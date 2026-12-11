@@ -45,7 +45,15 @@ docker compose up web-frontend
 - **ESP32 URL**: e.g. `http://192.168.1.50:80`
 - **Bayesian Server URL**: e.g. `http://192.168.1.7:8080`
 - **Polling interval**: in ms (default 2000ms)
+- **Watering mode**: `automatic` / `notification` / `custom` switch (`POST /api/service/watering-mode`); in `custom` a per-plant matrix (Automatica / Notifica) is shown and saved as the `plan`. Persisted on the server first, then mirrored to `localStorage` (rolls back to the server value if the call fails)
 - All settings persisted to browser `localStorage`
+
+### Notifications
+- **Bell** in the header shows the unread count from `GET /api/notifications` (a notification counts as unread until it is opened *and* read); the **Server** badge next to it turns red only when `/api/dashboard` fails
+- **Watering report modal**: clicking a bell entry (or the toast of a new proposal) opens an informative-only modal listing plant-by-plant doses in mL plus the total — no "run now" action
+- **Browser Notification API**: a system notification is raised for proposals arriving while the tab is in the background; clicking it focuses the tab and opens the report
+- **Notification centre**: the bell dropdown is the full history with per-row "read" and a "mark all as read" action (portal only — the mobile app only receives notifications)
+- Polls every 30 s via `useNotifications`; `automatic` mode behaviour is unchanged
 
 ## Tech stack
 
@@ -80,3 +88,17 @@ The Bayesian server (`FastAPI`) has `CORSMiddleware(allow_origins=["*"])` enable
 | Export audit log | `{bayesianUrl}/api/audit-log/export` | GET | — |
 | Firmware version (relay) | `{bayesianUrl}/api/esp/version` | GET | — |
 | Upload firmware (relay) | `{bayesianUrl}/api/esp/ota` | POST | `multipart` file `.bin` |
+| Run inference now | `{bayesianUrl}/api/inference/run` | POST | — → `{status, watered, proposed, mode}` |
+| Watering mode + plan | `{bayesianUrl}/api/service/watering-mode` | POST | `{"mode": "automatic\|notification\|custom", "plan"?: {plant: "automatic\|notification"}}` |
+| Service config | `{bayesianUrl}/api/service/config` | GET | — → `{config: {paused, watering_mode, watering_plan, …}}` |
+| Notification list | `{bayesianUrl}/api/notifications` | GET | `?limit=` → `{notifications, unread_count}` |
+| Mark opened (modal shown) | `{bayesianUrl}/api/notifications/{id}/open` | POST | — |
+| Mark read (centre) | `{bayesianUrl}/api/notifications/{id}/read` | POST | — |
+| Mark all read | `{bayesianUrl}/api/notifications/read-all` | POST | — |
+
+## Tests
+
+```bash
+npm test     # vitest — health-badge reducer (services/health.js)
+npm run build
+```

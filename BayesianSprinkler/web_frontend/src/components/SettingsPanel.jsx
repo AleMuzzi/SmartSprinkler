@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { loadSettings, saveSettings } from '../services/settings.js'
-import { fetchServiceConfig, setServicePaused } from '../services/api.js'
+import { fetchServiceConfig, setServicePaused, setWateringMode as persistWateringMode, parseWateringPlan, PLANTS } from '../services/api.js'
+import { requestNotificationPermission } from '../services/browserNotifications.js'
 import { LOCATION_OPTIONS, WATERING_OPTIONS, THEME_OPTIONS } from './setupOptions.js'
 
 export function SettingsPanel({ onSave }) {
@@ -14,6 +15,13 @@ export function SettingsPanel({ onSave }) {
   const [servicePaused, setServicePausedState] = useState(false)
   const [serviceLoading, setServiceLoading] = useState(false)
   const [serviceError, setServiceError] = useState(null)
+  // Value actually persisted on the server — the watering mode is owned by
+  // the backend, not by localStorage.
+  const [serverMode, setServerMode] = useState('automatic')
+  const [modeError, setModeError] = useState(null)
+  // Per-plant plan used by the "custom" mode: {plantId: 'automatic'|'notification'}.
+  const [serverPlan, setServerPlan] = useState({})
+  const [wateringPlan, setWateringPlan] = useState({})
 
   useEffect(() => {
     const s = loadSettings()
@@ -27,12 +35,60 @@ export function SettingsPanel({ onSave }) {
 
   useEffect(() => {
     fetchServiceConfig()
-      .then((data) => setServicePausedState(data.config?.paused === '1'))
+      .then((data) => {
+        setServicePausedState(data.config?.paused === '1')
+        const mode = data.config?.watering_mode
+        const plan = parseWateringPlan(data.config?.watering_plan)
+        setServerPlan(plan)
+        setWateringPlan(plan)
+        if (mode === 'automatic' || mode === 'notification' || mode === 'custom') {
+          setServerMode(mode)
+          setWateringMode(mode)
+        }
+      })
       .catch((e) => setServiceError(e.message))
   }, [])
 
-  const handleSave = () => {
+  const planChanged =
+    wateringMode === 'custom' &&
+    JSON.stringify(wateringPlan) !== JSON.stringify(serverPlan)
+
+  const setPlantAction = (plantId, action) => {
+    setWateringPlan((prev) => ({ ...prev, [plantId]: action }))
+    setSaved(false)
+  }
+
+  const handleSave = async () => {
+    setModeError(null)
+    // Local settings first: the URLs must be applied even when the server is
+    // unreachable — that is exactly the situation in which the user is
+    // changing them. Everything else (mode, plan) is persisted right after,
+    // now against the NEW url.
     saveSettings({ espUrl, bayesianUrl, pollingInterval, useLocation, wateringMode, theme })
+
+    // The server is the source of truth for the watering mode: persist it so
+    // the local copy can never claim a mode the backend doesn't have.
+    if (wateringMode !== serverMode || planChanged) {
+      try {
+        await persistWateringMode(
+          wateringMode,
+          wateringMode === 'custom' ? wateringPlan : undefined,
+        )
+        setServerMode(wateringMode)
+        if (wateringMode === 'custom') setServerPlan(wateringPlan)
+        if (wateringMode === 'notification') {
+          // User gesture: the browser only honours the permission prompt here.
+          requestNotificationPermission()
+        }
+      } catch (e) {
+        // Non-blocking: the URL switch below must still take effect. The
+        // panel keeps showing the mode the server actually has.
+        setModeError(
+          `Impostazioni salvate, ma la modalità non è stata salvata sul server: ${e.message}`,
+        )
+      }
+    }
+
     setSaved(true)
     setTimeout(() => setSaved(false), 2000)
     onSave?.()
@@ -40,7 +96,7 @@ export function SettingsPanel({ onSave }) {
 
   const hasChanges = () => {
     const s = loadSettings()
-    return s.espUrl !== espUrl || s.bayesianUrl !== bayesianUrl || s.pollingInterval !== pollingInterval || s.useLocation !== useLocation || s.wateringMode !== wateringMode || s.theme !== theme
+    return s.espUrl !== espUrl || s.bayesianUrl !== bayesianUrl || s.pollingInterval !== pollingInterval || s.useLocation !== useLocation || s.wateringMode !== wateringMode || s.theme !== theme || planChanged
   }
 
   return (
@@ -109,7 +165,20 @@ export function SettingsPanel({ onSave }) {
             {WATERING_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
-                onClick={() => { setWateringMode(opt.value); setSaved(false) }}
+                onClick={() => {
+                  setWateringMode(opt.value)
+                  if (opt.value === 'custom') {
+                    // Seed the plan from the server copy, defaulting every
+                    // plant to automatic (today's behaviour).
+                    setWateringPlan((prev) => {
+                      if (Object.keys(prev).length) return prev
+                      const next = {}
+                      PLANTS.forEach((p) => { next[p.id] = serverPlan[p.id] || 'automatic' })
+                      return next
+                    })
+                  }
+                  setSaved(false)
+                }}
                 className={`flex-1 py-2 rounded-lg text-sm font-medium ${
                   wateringMode === opt.value ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600'
                 }`}
@@ -120,9 +189,54 @@ export function SettingsPanel({ onSave }) {
           </div>
           <p className="text-xs text-gray-400 mt-1">
             {wateringMode === 'notification'
-              ? 'In futuro: invece di innaffiare invieremo una notifica'
-              : 'L’innaffiatura parte automaticamente'}
+              ? 'Il server non innaffia: genera una notifica con le piante e i ml da erogare'
+              : wateringMode === 'custom'
+                ? 'Ogni pianta segue la scelta che le dai qui sotto'
+                : 'L’innaffiatura parte automaticamente'}
           </p>
+
+          {wateringMode === 'custom' && (
+            <div className="mt-3 space-y-2">
+              {PLANTS.map((plant) => {
+                const action = wateringPlan[plant.id] || 'automatic'
+                return (
+                  <div
+                    key={plant.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-gray-200 px-3 py-2"
+                  >
+                    <span className="text-sm text-gray-700">{plant.label}</span>
+                    <div className="flex gap-1">
+                      {[
+                        { value: 'automatic', icon: '💧', label: 'Automatica' },
+                        { value: 'notification', icon: '🔔', label: 'Notifica' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.value}
+                          onClick={() => setPlantAction(plant.id, opt.value)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium ${
+                            action === opt.value
+                              ? opt.value === 'automatic'
+                                ? 'bg-blue-500 text-white'
+                                : 'bg-amber-500 text-white'
+                              : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
+                          }`}
+                        >
+                          {opt.icon} {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )
+              })}
+              <p className="text-xs text-gray-400">
+                💧 innaffia come in modalità automatica · 🔔 genera solo la notifica con i ml da erogare
+              </p>
+            </div>
+          )}
+
+          {modeError && (
+            <p className="text-xs text-red-500 mt-1">{modeError}</p>
+          )}
         </div>
 
         <div>

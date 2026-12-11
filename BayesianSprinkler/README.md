@@ -179,6 +179,15 @@ Starts a FastAPI server (default `http://0.0.0.0:8080`) with:
 | `/api/audit-log` | GET | Audit log entries (newest first), filterable by `filter` / `category`, with `limit` |
 | `/api/audit-log` | DELETE | Clear all audit log entries |
 | `/api/audit-log/export` | GET | Download the audit log as CSV |
+| `/api/inference/run` | POST | Run one inference cycle immediately; returns `{status, watered, mode}` |
+| `/api/service/config` | GET | All `service_config` pairs (`paused`, `watering_mode`) |
+| `/api/service/pause` | POST | Stop the hourly inference job (idempotent) |
+| `/api/service/resume` | POST | Restart the hourly inference job (idempotent) |
+| `/api/service/watering-mode` | POST | Switch between `automatic`, `notification` and `custom` (persisted, optional per-plant `plan`) |
+| `/api/notifications` | GET | Watering notification history + `unread_count` badge |
+| `/api/notifications/{id}/open` | POST | Mark one notification as opened (its modal was shown) |
+| `/api/notifications/{id}/read` | POST | Mark one notification as read from the centre |
+| `/api/notifications/read-all` | POST | Mark every notification as read |
 
 ### Background jobs (APScheduler)
 
@@ -187,6 +196,23 @@ Starts a FastAPI server (default `http://0.0.0.0:8080`) with:
 | **Inference cycle** | `poll_interval` (default 1800 s) | Reads ESP sensors + weather, logs every plant's BN decision (`need_water=yes/no`) to SQLite, waters if `P(need water) > threshold` |
 
 Dry-day telemetry stays consistent because the plant loop also logs to SQLite during the inference cycle itself.
+
+### Watering modes & notifications
+
+`POST /api/service/watering-mode` picks how the cycle acts; the value is persisted in `service_config` and read back by every client via `GET /api/service/config`.
+
+| Mode | Inference cycle | Clients see |
+|---|---|---|
+| `automatic` (default) | Waters through the ESP exactly as before | Nothing new |
+| `notification` | **Dry-run**: same doses, no ESP command, cistern untouched, `_last_watered_doses` not updated | A notification with the exact mL the automatic mode would have dispensed |
+| `custom` | Per plant, following `service_config.watering_plan`: `automatic` waters, `notification` proposes | A notification carrying only the proposed plants |
+
+- The plan is set together with the mode (`POST /api/service/watering-mode` with `{"mode": "custom", "plan": {plant: "automatic"|"notification"}}`), persisted as JSON and returned expanded to every configured plant; plants missing from the plan default to `automatic`.
+- The `water_low_alert` gate and the watering-hour window stay active in dry-run, so a proposal is created exactly when watering would have happened.
+- Each proposal is persisted in the `notifications` table (capped at 200 rows, newest first) as `title`/`body`/`doses` JSON.
+- **Dedup, scoped to the day**: while the soil stays dry the hourly cycle recomputes the same doses — an identical `title`+`body` already reported *today* is not inserted again, so neither the portal nor the phone is notified twice. The same proposal on a new day is news and is sent again; any change in plants or doses also produces a new notification.
+- The badge counts notifications that were **neither opened** (report modal shown) **nor read** (seen in the notification centre). `opened_at`/`read_at` are set server-side by the endpoints above.
+- Clients: the web portal shows a bell + modal (`NotificationBell`, `WateringReportModal`); the Flutter app polls every 30 s and shows an in-app dialog when in the foreground, a system notification otherwise (Android only — iOS has no background service).
 
 ### Sensor routing & error handling
 
@@ -205,6 +231,9 @@ sensor_history (id, timestamp, plant_type, soil_moisture,
                 rain_forecast, need_water)
 
 audit_log (id, timestamp, category, message, details)
+
+notifications (id, source, doses, title, body,
+               created_at, opened_at, read_at)
 ```
 
 The `audit_log` table records every inference, ESP command, water-level alert, and error (with traceback) so failures are greppable and exportable via `/api/audit-log/export`.
