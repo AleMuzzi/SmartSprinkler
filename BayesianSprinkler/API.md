@@ -121,6 +121,178 @@ Triggers manual watering for a specified plant. Logs a sensor snapshot to the da
 
 ---
 
+### `POST /api/inference/run`
+
+Forces one full inference cycle on demand — the same code path as the scheduled job.
+
+**Tags:** `Inference`
+
+**Response** `200 OK`
+
+```json
+{
+  "status": "ok",
+  "watered": {},
+  "proposed": {"habanero": 138.0, "naga_morich": 121.0},
+  "mode": "notification"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `watered` | `object` | `{plant_id: dose_ml}` actually dispensed by this cycle |
+| `proposed` | `object` | `{plant_id: dose_ml}` reported to the clients instead of being dispensed (empty in `automatic` mode, all of them in `notification` mode, the "notification" half of the plan in `custom` mode) |
+| `mode` | `string` | `"automatic"` \| `"notification"` \| `"custom"` — current watering mode |
+
+`503 Service Unavailable` when the cycle fails (ESP unreachable or model error).
+
+---
+
+### `GET /api/service/config`
+
+Returns every persisted `service_config` key/value pair (`paused`, `watering_mode`, …).
+
+**Tags:** `Service`
+
+**Response** `200 OK`
+```json
+{"config": {"paused": "0", "watering_mode": "custom", "watering_plan": "{\"habanero\": \"automatic\", \"naga_morich\": \"notification\"}"}}
+```
+
+`watering_plan` is a JSON string (`{plant_id: "automatic"|"notification"}`) and only exists once a `custom` plan has been saved.
+
+---
+
+### `POST /api/service/pause` · `POST /api/service/resume`
+
+Pause/resume the hourly inference job (idempotent).
+
+**Tags:** `Service`
+
+**Response** `200 OK`
+```json
+{"status": "ok", "paused": true, "previous": false}
+```
+
+---
+
+### `POST /api/service/watering-mode`
+
+Switches between the two watering modes. Persisted in `service_config`, so it survives restarts and is visible to every client through `GET /api/service/config`.
+
+**Tags:** `Service`
+
+**Request Body**
+
+```json
+{"mode": "notification"}
+```
+
+| Value | Behaviour |
+|-------|-----------|
+| `automatic` (default) | The inference cycle dispenses water through the ESP as usual and creates **no** notification |
+| `notification` | Dry-run: the exact same doses are computed, **no** ESP command is sent and the cistern is untouched — a notification carrying the doses is stored instead. The `water_low_alert` gate and the watering-hour window stay active |
+| `custom` | Per-plant mix: the plants whose plan entry is `automatic` are watered, the ones marked `notification` are reported. Send the plan alongside the mode |
+
+**Per-plant plan** (`custom` only)
+
+```json
+{"mode": "custom", "plan": {"habanero": "automatic", "naga_morich": "notification"}}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `plan` | `object` | `{plant_id: "automatic" \| "notification"}`. Plants missing from the plan default to `automatic`; unknown plant ids → `422`. Omit it to keep the previously stored plan |
+
+The plan is persisted in `service_config.watering_plan` (JSON) and returned in the response as `plan`, expanded to every configured plant.
+
+**Responses**
+
+`200 OK`
+```json
+{"status": "ok", "mode": "custom", "previous": "automatic", "plan": {"habanero": "automatic", "naga_morich": "notification"}}
+```
+
+`422 Unprocessable Entity` for an unknown mode or an unknown plant id in `plan`.
+
+---
+
+### `GET /api/notifications`
+
+Watering notification history, newest first, plus the unread badge count.
+
+**Tags:** `Notifications`
+
+**Query:** `limit` (default `50`, max 200 rows kept in total — older rows are dropped)
+
+**Response** `200 OK`
+
+```json
+{
+  "notifications": [
+    {
+      "id": 7,
+      "source": "manual",
+      "title": "2 piante da innaffiare",
+      "body": "Habanero 138 ml, Naga Morich 121 ml — totale 259 ml",
+      "doses": {"habanero": 138.0, "naga_morich": 121.0},
+      "created_at": "2026-06-10T14:04:12+00:00",
+      "opened_at": null,
+      "read_at": null,
+      "unread": true
+    }
+  ],
+  "unread_count": 1
+}
+```
+
+`unread` is `true` only when the row has been neither opened (modal shown) nor read (seen in the notification centre) — that is exactly what drives the bell badge.
+
+**Dedup:** the hourly cycle recomputes the same doses while the soil stays dry; a proposal whose `title`+`body` already exists **on the same day** is **not** inserted again, so clients are never notified twice about the same proposal. The check is scoped to the current local day: the identical proposal on a new day is news again and **is** sent. Any change in plants or doses produces a different body and therefore a new notification.
+
+---
+
+### `POST /api/notifications/{notification_id}/open`
+
+Marks one notification as opened (its modal was shown). Idempotent; clears the badge when it was the last unread one.
+
+**Tags:** `Notifications`
+
+**Response** `200 OK`
+```json
+{"status": "ok", "id": 7, "unread_count": 0}
+```
+
+`404` when the id is unknown.
+
+---
+
+### `POST /api/notifications/{notification_id}/read`
+
+Marks one notification as read from the notification centre (same badge rule as `/open`).
+
+**Tags:** `Notifications`
+
+**Response** `200 OK`
+```json
+{"status": "ok", "id": 7, "unread_count": 0}
+```
+
+---
+
+### `POST /api/notifications/read-all`
+
+Marks every notification as read — used by "mark all as read".
+
+**Tags:** `Notifications`
+
+**Response** `200 OK`
+```json
+{"status": "ok", "updated": 12, "unread_count": 0}
+```
+
+---
+
 ### `GET /api/health`
 
 Health check endpoint.
@@ -199,6 +371,21 @@ Evidence node scores are derived from discretized sensor states:
 | `rain_forecast` | TEXT | `"yes"` \| `"no"` |
 | `need_water` | TEXT | `"yes"` \| `"no"` |
 
+**Table: `notifications`**
+
+Watering proposals produced in `notification` mode (history capped at 200 rows).
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | INTEGER | Primary key, autoincrement |
+| `source` | TEXT | `"manual"` (POST /api/inference/run) \| `"scheduled"` (hourly job) |
+| `doses` | TEXT | JSON `{plant_id: dose_ml}` |
+| `title` | TEXT | e.g. `"2 piante da innaffiare"` |
+| `body` | TEXT | e.g. `"Habanero 138 ml, Naga Morich 121 ml — totale 259 ml"` |
+| `created_at` | TEXT | ISO 8601 datetime |
+| `opened_at` | TEXT \| NULL | Set when a client shows the report modal |
+| `read_at` | TEXT \| NULL | Set when the row is read in the notification centre |
+
 ---
 
 ## Plant Configuration
@@ -241,3 +428,7 @@ Runs on the configured `esp.poll_interval` (default 1800s / 30 minutes). This is
 2. Fetches weather data
 3. Computes P(NeedWater=yes) for each plant and logs every snapshot (`need_water=yes/no`) to SQLite — plants outside the watering hour window are still logged
 4. Triggers watering if probability > threshold and pump is not already running (respecting the hour window)
+
+**Notification mode** (`service_config.watering_mode = "notification"`) makes step 4 a dry-run: the doses are computed exactly as before but no `POST /command` reaches the ESP and the cistern estimate is untouched; instead a row is written to `notifications` (skipped when an identical proposal is already in the history *for today*). The `water_low_alert` gate and the hour window are still evaluated, so a refill is proposed exactly when watering would have happened.
+
+**Custom mode** (`= "custom"`) splits step 4 per plant using `service_config.watering_plan`: entries marked `automatic` go through the ESP as usual, entries marked `notification` are proposed and reported instead — a single notification carries the proposed subset.

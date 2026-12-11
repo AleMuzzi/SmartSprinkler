@@ -6,6 +6,7 @@ portal's bell and by the mobile app.
 """
 
 import pytest
+from datetime import timedelta
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -25,8 +26,10 @@ def db(tmp_path, monkeypatch):
 def reset_watering_mode():
     """``state`` is a module singleton — always start/end on automatic."""
     api.state._watering_mode = "automatic"
+    api.state._watering_plan = {}
     yield
     api.state._watering_mode = "automatic"
+    api.state._watering_plan = {}
 
 
 @pytest.fixture
@@ -70,8 +73,11 @@ def _run_inference(client, status: dict | None = None):
     return response, start, stop
 
 
-def _set_mode(client, mode: str):
-    return client.post("/api/service/watering-mode", json={"mode": mode})
+def _set_mode(client, mode: str, plan: dict | None = None):
+    body: dict = {"mode": mode}
+    if plan is not None:
+        body["plan"] = plan
+    return client.post("/api/service/watering-mode", json=body)
 
 
 class TestWateringMode:
@@ -86,6 +92,7 @@ class TestWateringMode:
             "status": "ok",
             "mode": "notification",
             "previous": "automatic",
+            "plan": {},
         }
         assert api.state._watering_mode == "notification"
         assert database.get_service_config("watering_mode") == "notification"
@@ -118,10 +125,11 @@ class TestNotificationModeDryRun:
         body = response.json()
         assert body["mode"] == "notification"
         # Same values the automatic mode would have dispensed: mL, above the
-        # hardware pulse floor.
-        assert body["watered"], "expected at least one thirsty plant"
-        assert all(dose >= api._MIN_DOSE_ML for dose in body["watered"].values())
+        # hardware pulse floor — reported, never watered.
+        assert body["proposed"], "expected at least one thirsty plant"
+        assert all(dose >= api._MIN_DOSE_ML for dose in body["proposed"].values())
         # Nothing was actually dispensed.
+        assert body["watered"] == {}
         start.assert_not_called()
         stop.assert_not_called()
         assert api.state._cistern_level_ml == cistern_before
@@ -131,7 +139,7 @@ class TestNotificationModeDryRun:
         _set_mode(client, "notification")
 
         response, _, _ = _run_inference(client)
-        doses = response.json()["watered"]
+        doses = response.json()["proposed"]
 
         listing = client.get("/api/notifications").json()
         assert listing["unread_count"] == 1
@@ -143,6 +151,52 @@ class TestNotificationModeDryRun:
         assert notification["opened_at"] is None
         assert notification["read_at"] is None
         assert str(int(doses["habanero"])) in notification["body"]
+
+    def test_identical_proposal_is_not_reported_twice(self, client):
+        """The hourly cycle recomputes the same doses while the soil stays
+        dry — a second identical title+body must be skipped, otherwise the
+        phone would buzz every hour about a proposal already shown."""
+        _set_mode(client, "notification")
+
+        _run_inference(client)
+        response, _, _ = _run_inference(client)
+
+        assert response.status_code == 200
+        listing = client.get("/api/notifications").json()
+        assert len(listing["notifications"]) == 1
+        assert listing["unread_count"] == 1
+
+        # A genuinely different proposal (different plants or doses) is still
+        # reported: only an exact title+body match is suppressed.
+        new_id = api._create_watering_notification(
+            {"habanero": 200.0}, "manual", TEST_CONFIG
+        )
+        assert new_id is not None
+        listing = client.get("/api/notifications").json()
+        assert len(listing["notifications"]) == 2
+        assert listing["unread_count"] == 2
+
+    def test_same_proposal_is_reported_again_on_a_new_day(self, client):
+        """Dedup is scoped to the current day: yesterday's identical proposal
+        is history, not a reason to stay silent today."""
+        _set_mode(client, "notification")
+        _run_inference(client)
+
+        with database.get_connection() as conn:
+            conn.execute(
+                "UPDATE notifications SET created_at = ? "
+                "WHERE id = (SELECT MIN(id) FROM notifications)",
+                ((database.now_local() - timedelta(days=1)).isoformat(),),
+            )
+            conn.commit()
+
+        response, _, _ = _run_inference(client)
+
+        assert response.status_code == 200
+        assert response.json()["proposed"]
+        listing = client.get("/api/notifications").json()
+        assert len(listing["notifications"]) == 2
+        assert listing["unread_count"] == 2
 
     def test_automatic_mode_waters_and_notifies_nothing(self, client):
         response, start, stop = _run_inference(client)
@@ -167,8 +221,94 @@ class TestNotificationModeDryRun:
 
         assert response.status_code == 200
         assert response.json()["watered"] == {}
+        assert response.json()["proposed"] == {}
         start.assert_not_called()
         assert client.get("/api/notifications").json()["unread_count"] == 0
+
+
+class TestCustomMode:
+    """``custom``: water the plants marked automatic, notify for the rest."""
+
+    PLAN = {
+        "habanero": "automatic",
+        "naga_morich": "notification",
+        "carolina_reaper": "notification",
+        "rosmarino": "notification",
+    }
+
+    def test_plan_is_persisted_and_expanded_to_every_plant(self, client):
+        response = _set_mode(client, "custom", plan=self.PLAN)
+
+        assert response.status_code == 200
+        plan = response.json()["plan"]
+        # Every configured plant has an entry; missing ones default to automatic.
+        assert set(plan) == set(TEST_CONFIG["plants"])
+        assert plan["habanero"] == "automatic"
+        assert plan["naga_morich"] == "notification"
+        assert api.state._watering_plan == plan
+        stored = database.get_service_config("watering_plan")
+        assert stored is not None and "naga_morich" in stored
+        assert api.state._watering_mode == "custom"
+
+    def test_unknown_plant_in_plan_is_rejected(self, client):
+        response = _set_mode(client, "custom", plan={"fern": "notification"})
+
+        assert response.status_code == 422
+        assert api.state._watering_mode == "automatic"
+
+    def test_waters_automatic_plants_and_notifies_the_rest(self, client):
+        cistern_before = api.state._cistern_level_ml
+        _set_mode(client, "custom", plan=self.PLAN)
+
+        response, start, stop = _run_inference(client)
+        body = response.json()
+
+        assert body["mode"] == "custom"
+        # The automatic plant is watered for real…
+        assert "habanero" in body["watered"]
+        assert start.call_count == len(body["watered"])
+        assert stop.call_count == len(body["watered"])
+        # …the notification plants are only proposed.
+        assert body["proposed"]
+        assert "habanero" not in body["proposed"]
+        assert set(body["proposed"]) <= {"naga_morich", "carolina_reaper", "rosmarino"}
+        assert api.state._last_watered_doses == {"habanero": body["watered"]["habanero"]}
+        # Cistern only paid for the plants that really got water.
+        assert api.state._cistern_level_ml == pytest.approx(
+            cistern_before - body["watered"]["habanero"]
+        )
+
+        # A single notification carries the proposed subset only.
+        listing = client.get("/api/notifications").json()
+        assert listing["unread_count"] == 1
+        notification = listing["notifications"][0]
+        assert set(notification["doses"]) == set(body["proposed"])
+        assert "habanero" not in notification["doses"]
+
+    def test_all_automatic_plan_waters_everything_and_notifies_nothing(self, client):
+        _set_mode(
+            client,
+            "custom",
+            plan={name: "automatic" for name in TEST_CONFIG["plants"]},
+        )
+
+        response, start, _ = _run_inference(client)
+        body = response.json()
+
+        assert body["proposed"] == {}
+        assert body["watered"]
+        assert start.call_count == len(body["watered"])
+        assert client.get("/api/notifications").json()["notifications"] == []
+
+    def test_plan_is_kept_when_switching_mode(self, client):
+        _set_mode(client, "custom", plan=self.PLAN)
+        _set_mode(client, "notification")
+        assert api.state._watering_plan["naga_morich"] == "notification"
+
+        # Back to custom: the previous plan applies again without resending it.
+        _set_mode(client, "custom")
+        assert api.state._watering_plan["naga_morich"] == "notification"
+        assert database.get_service_config("watering_mode") == "custom"
 
 
 class TestNotificationCentre:

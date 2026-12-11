@@ -1,4 +1,5 @@
 import logging
+import json
 import os
 import re
 import time
@@ -38,6 +39,7 @@ from bayesian_sprinkler.database import (
     get_cistern_level,
     set_cistern_level,
     insert_notification,
+    notification_exists_with,
     list_notifications,
     mark_notification_opened,
     mark_notification_read,
@@ -77,9 +79,14 @@ class AppState:
         self._service_paused: bool = False
         # Watering behaviour: "automatic" dispenses water as soon as the
         # inference cycle asks for it; "notification" only computes the same
-        # doses and notifies the clients instead. Persisted in service_config
+        # doses and notifies the clients instead; "custom" waters the plants
+        # whose entry in ``_watering_plan`` is "automatic" and notifies for
+        # the ones marked "notification". Persisted in service_config
         # so the portal, the app and the hourly job all agree on it.
         self._watering_mode: str = "automatic"
+        # {plant_id: "automatic" | "notification"} — only consulted in
+        # "custom" mode; a plant absent from the plan counts as "automatic".
+        self._watering_plan: dict[str, str] = {}
 
 
 state = AppState()
@@ -128,12 +135,19 @@ class ManualWaterRequest(BaseModel):
 
 
 # Watering modes understood by the server. Kept as a Literal on the request
-# model so FastAPI rejects anything else with a 422.
-WateringMode = Literal["automatic", "notification"]
+# model so FastAPI rejects anything else with a 422. ``custom`` follows the
+# per-plant plan sent alongside the mode.
+WateringMode = Literal["automatic", "notification", "custom"]
+
+# Per-plant action inside ``custom`` mode.
+PlantWateringAction = Literal["automatic", "notification"]
 
 
 class WateringModeRequest(BaseModel):
     mode: WateringMode
+    # Only meaningful for ``custom``: ``{plant_id: "automatic"|"notification"}``.
+    # Plants missing from the plan default to ``automatic``.
+    plan: dict[str, PlantWateringAction] | None = None
 
 
 class EvidenceNode(BaseModel):
@@ -242,6 +256,39 @@ def _unschedule_inference(st: AppState) -> None:
         pass  # APScheduler raises JobLookupError when the job is absent
 
 
+def _load_watering_plan() -> dict[str, str]:
+    """Read the persisted per-plant plan, dropping malformed/unknown entries.
+
+    Stored as a JSON blob in ``service_config`` so the portal, the app and
+    the hourly job all see the same plan. Anything unexpected degrades to an
+    empty plan (= every plant automatic) rather than failing startup.
+    """
+    raw = get_service_config("watering_plan")
+    if not raw:
+        return {}
+    try:
+        saved = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring malformed watering_plan in service_config")
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    return {
+        plant: action
+        for plant, action in saved.items()
+        if action in ("automatic", "notification")
+    }
+
+
+def _full_watering_plan(plan: dict) -> dict[str, str]:
+    """Expand a partial plan to every configured plant (missing → automatic)."""
+    plants = (state.config or {}).get("plants", {})
+    return {
+        name: "notification" if plan.get(name) == "notification" else "automatic"
+        for name in plants
+    }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 15-day on-server retention for ESP events (matches the firmware's own
@@ -251,7 +298,12 @@ async def lifespan(app: FastAPI):
         logger.info("Pruned %d stale ESP events (retention 15 days)", deleted)
     state._service_paused = get_service_config("paused", "0") == "1"
     saved_mode = get_service_config("watering_mode", "automatic")
-    state._watering_mode = saved_mode if saved_mode in ("automatic", "notification") else "automatic"
+    state._watering_mode = (
+        saved_mode
+        if saved_mode in ("automatic", "notification", "custom")
+        else "automatic"
+    )
+    state._watering_plan = _load_watering_plan()
     state.scheduler = BackgroundScheduler()
     state.scheduler.add_job(
         func=lambda: _poll_weather(state),
@@ -778,20 +830,31 @@ def _register_routes(app: FastAPI):
 
         In ``notification`` mode nothing is dispensed: the same doses are
         computed, persisted as a notification and reported back with
-        ``mode`` so the caller can show the matching message.
+        ``mode`` so the caller can show the matching message. In ``custom``
+        mode ``watered`` and ``proposed`` split the plants per the plan.
         """
-        watered = _inference_cycle(state, source="manual")
-        if watered is None:
+        outcome = _inference_cycle(state, source="manual")
+        if outcome is None:
             raise HTTPException(
                 503, "Inference failed — check server/ESP logs for details"
             )
+        watered = outcome["watered"]
+        proposed = outcome["proposed"]
         log_event(
             "inference",
             "Manual inference triggered",
-            details=f"watered={list(watered.keys())} mode={state._watering_mode}",
+            details=(
+                f"watered={list(watered.keys())} proposed={list(proposed.keys())} "
+                f"mode={state._watering_mode}"
+            ),
             level="info",
         )
-        return {"status": "ok", "watered": watered, "mode": state._watering_mode}
+        return {
+            "status": "ok",
+            "watered": watered,
+            "proposed": proposed,
+            "mode": state._watering_mode,
+        }
 
     @app.get(
         "/api/service/config",
@@ -855,19 +918,40 @@ def _register_routes(app: FastAPI):
         """Persist the watering mode used by every inference cycle.
 
         ``automatic`` (default) dispenses water immediately; ``notification``
-        only computes the doses and stores a notification for the clients.
+        only computes the doses and stores a notification for the clients;
+        ``custom`` mixes both, following ``plan`` plant by plant.
         """
+        if req.plan is not None:
+            unknown = set(req.plan) - set((state.config or {}).get("plants", {}))
+            if unknown:
+                raise HTTPException(
+                    422, f"Unknown plant(s): {', '.join(sorted(unknown))}"
+                )
         previous = state._watering_mode
         state._watering_mode = req.mode
         set_service_config("watering_mode", req.mode)
-        logger.info("Watering mode: %s → %s", previous, req.mode)
+        if req.plan is not None:
+            state._watering_plan = _full_watering_plan(req.plan)
+            set_service_config("watering_plan", json.dumps(state._watering_plan))
+        logger.info(
+            "Watering mode: %s → %s (plan=%s)",
+            previous, req.mode, state._watering_plan or "all automatic",
+        )
         log_event(
             "inference",
             "Watering mode changed",
-            details=f"mode={req.mode} previous={previous}",
+            details=(
+                f"mode={req.mode} previous={previous} "
+                f"plan={json.dumps(state._watering_plan) if state._watering_plan else 'all automatic'}"
+            ),
             level="info",
         )
-        return {"status": "ok", "mode": req.mode, "previous": previous}
+        return {
+            "status": "ok",
+            "mode": req.mode,
+            "previous": previous,
+            "plan": dict(state._watering_plan),
+        }
 
     @app.get(
         "/api/notifications",
@@ -1403,30 +1487,58 @@ def _register_routes(app: FastAPI):
 # ── Background jobs ─────────────────────────────────────────────────
 
 
-def _inference_cycle(st: AppState, source: str = "scheduled") -> dict[str, float] | None:
-    """Run one full inference cycle and return the proposed/watered doses.
+def _inference_cycle(st: AppState, source: str = "scheduled") -> dict | None:
+    """Run one full inference cycle and report what it did.
 
-    Returns ``{plant_name: dose_ml}``, or ``None`` when the cycle failed
-    (error is logged). The scheduled job ignores the return value; the manual
-    ``/api/inference/run`` endpoint relays it to the caller.
+    Returns ``{"watered": {plant: ml}, "proposed": {plant: ml}}``, or ``None``
+    when the cycle failed (error is logged). ``watered`` holds the doses that
+    were actually dispensed (empty in ``notification`` mode); ``proposed``
+    holds the doses that were only reported to the clients. The scheduled job
+    ignores the return value; the manual ``/api/inference/run`` endpoint
+    relays it to the caller.
 
-    With ``st._watering_mode == "notification"`` the cycle runs in dry-run
-    mode: the very same doses are computed but the ESP is never commanded and
-    the cistern is left untouched — a notification carrying those doses is
-    persisted instead so the portal and the app can show it.
+    Mode handling:
+
+    - ``automatic`` — everything is watered, nothing is proposed.
+    - ``notification`` — dry-run: the very same doses are computed but the ESP
+      is never commanded and the cistern is left untouched; all of them are
+      proposed and persisted as a notification.
+    - ``custom`` — per plant: ``_watering_plan[plant] == "automatic"`` waters,
+      ``"notification"`` proposes. A notification is created for the proposed
+      subset only.
     """
     try:
         status = st.esp.get_status()
         _capture_esp_status(st, status)
-        dry_run = st._watering_mode == "notification"
-        doses = _run_inference_with_status(st, status, dry_run=dry_run)
-        if dry_run and doses:
-            notification_id = _create_watering_notification(doses, source, st.config)
-            logger.info(
-                "Watering notification #%d created (%d plants, mode=notification)",
-                notification_id, len(doses),
+        mode = st._watering_mode
+        dry_run = mode == "notification"
+        notify_only = (
+            {
+                plant
+                for plant, action in st._watering_plan.items()
+                if action == "notification"
+            }
+            if mode == "custom"
+            else set()
+        )
+        proposed: dict[str, float] = {}
+        watered = _run_inference_with_status(
+            st,
+            status,
+            dry_run=dry_run,
+            notify_only=notify_only,
+            proposed_doses=proposed,
+        )
+        if proposed:
+            notification_id = _create_watering_notification(
+                proposed, source, st.config
             )
-        return doses
+            if notification_id is not None:
+                logger.info(
+                    "Watering notification #%d created (%d plants, mode=%s)",
+                    notification_id, len(proposed), mode,
+                )
+        return {"watered": watered, "proposed": proposed}
     except Exception as e:
         tb = traceback.format_exc()
         logger.exception("Inference cycle failed")
@@ -1436,11 +1548,16 @@ def _inference_cycle(st: AppState, source: str = "scheduled") -> dict[str, float
 
 def _create_watering_notification(
     doses: dict[str, float], source: str, plants_cfg: dict
-) -> int:
+) -> int | None:
     """Persist a watering proposal and return the notification id.
 
     ``doses`` holds the exact mL values the automatic mode would have
     dispensed, so the modal shows the same numbers as a real watering.
+
+    Returns ``None`` when an identical proposal is already in the history:
+    the clients have been shown exactly that notification, so re-sending it
+    every hour would only be noise. Any change in plants or doses produces a
+    different body and therefore a new notification.
     """
     parts = [
         f"{plants_cfg.get(name, {}).get('display_name', name)} {dose:.0f} ml"
@@ -1453,6 +1570,11 @@ def _create_watering_notification(
         else f"{len(doses)} piante da innaffiare"
     )
     body = f"{', '.join(parts)} — totale {total:.0f} ml"
+    if notification_exists_with(title, body):
+        logger.info(
+            "Watering proposal already reported (%s) — duplicate skipped", body
+        )
+        return None
     return insert_notification(source=source, doses=doses, title=title, body=body)
 
 
@@ -1509,7 +1631,11 @@ def _capture_esp_status(st: AppState, status: dict) -> None:
 
 
 def _run_inference_with_status(
-    st: AppState, status: dict, dry_run: bool = False
+    st: AppState,
+    status: dict,
+    dry_run: bool = False,
+    notify_only: set[str] | None = None,
+    proposed_doses: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Run inference using a pre-fetched status dict.
 
@@ -1523,12 +1649,21 @@ def _run_inference_with_status(
         and never decrements the cistern — used by the ``notification``
         watering mode, where the user is notified instead of the plants
         being watered.
+    notify_only:
+        Plant ids that must be reported instead of watered while the rest of
+        the cycle waters normally — the ``custom`` mode's per-plant plan.
+        Ignored when ``dry_run`` is already True (everything is proposed).
+    proposed_doses:
+        Optional output dict receiving every proposed dose (both in dry-run
+        and for the ``notify_only`` plants), so the caller can build the
+        notification without re-deriving the split.
 
     Returns
     -------
     dict[str, float]
         ``{plant_name: dose_ml}`` for the plants that were *actually* watered
-        by THIS inference call (or that WOULD have been, in dry-run mode).
+        by THIS inference call (empty in dry-run mode — the proposals go to
+        ``proposed_doses``).
         Plants skipped due to the hour-window block, ``will_water=False``,
         or pump-already-on are NOT included.
         The caller (e.g. ``SimulationEngine._step_locked``) uses this dict
@@ -1537,6 +1672,7 @@ def _run_inference_with_status(
         across calls.
     """
     triggered_doses: dict[str, float] = {}
+    notify_only = notify_only or set()
     try:
         wx = st.weather.fetch()
         pump_on = status["water_pump"] == "on"
@@ -1710,11 +1846,13 @@ def _run_inference_with_status(
             )
 
             if will_water and status.get("water_low_alert") != "on":
-                if dry_run:
-                    # Notification mode: report the exact dose that would
+                if dry_run or plant_name in notify_only:
+                    # Notification mode (or this plant is set to "notification"
+                    # in the custom plan): report the exact dose that would
                     # have been dispensed, but never touch the ESP, the
                     # cistern or _last_watered_doses.
-                    triggered_doses[plant_name] = dose_ml
+                    if proposed_doses is not None:
+                        proposed_doses[plant_name] = dose_ml
                     cistern_capacity = st.config.get("cistern_capacity_ml", 30000)
                     log_event(
                         "inference",
@@ -1764,14 +1902,24 @@ def _run_inference_with_status(
                               details=f"prob={prob:.2f} threshold={threshold}",
                               level="warn")
 
-        verb = "proposed" if dry_run else "watered"
+        n_proposed = len(proposed_doses or {})
+        # Keep the historical message shape: "(N watered)" for real cycles and
+        # "(N proposed)" only when a dry-run actually had something to report;
+        # a custom-plan cycle reports both halves.
+        if dry_run and n_proposed:
+            verb = f"{n_proposed} proposed"
+        elif n_proposed:
+            verb = f"{len(triggered_doses)} watered, {n_proposed} proposed"
+        else:
+            verb = f"{len(triggered_doses)} watered"
         details = (f"plants={[c['display_name'] for c in st.config['plants'].values()]}; "
                    f"soil_moisture={status['soil_moisture']}; "
                    f"air_temp={status['air_temperature']}; air_humid={status['air_humidity']}; "
                    f"cloud_cover={wx['cloud_cover']}; rain={wx['rain_forecast']}; "
                    f"hour={hour_now}; watered={triggered_plants}; "
+                   f"proposed={list((proposed_doses or {}).keys())}; "
                    f"hour_blocked={blocked_by_hour}; bn_would_water={bn_would_water}; "
-                   f"mode={'notification' if dry_run else 'automatic'}")
+                   f"mode={st._watering_mode}")
         log_event("inference",
                   f"Inference cycle completed ({len(triggered_plants)} {verb})",
                   details=details,

@@ -6,6 +6,7 @@ export const LOCATION_OPTIONS = [
 export const WATERING_OPTIONS = [
   { value: 'automatic', icon: '💧', label: 'Automatica', hint: 'Avvia l’innaffiatura quando serve' },
   { value: 'notification', icon: '🔔', label: 'Notifica', hint: 'Ti avvisiamo, decidi tu' },
+  { value: 'custom', icon: '🎛️', label: 'Personalizzata', hint: 'Scegli pianta per pianta' },
 ]
 
 export const THEME_OPTIONS = [

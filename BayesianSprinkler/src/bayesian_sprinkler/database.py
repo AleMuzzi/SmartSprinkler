@@ -233,6 +233,28 @@ def list_notifications(limit: int = 50) -> list[dict]:
     return [_notification_to_dict(row) for row in rows]
 
 
+def notification_exists_with(title: str, body: str) -> bool:
+    """True when an identical proposal was already reported **today**.
+
+    The hourly cycle recomputes the same doses while the soil stays dry, so
+    without this check the clients would be notified over and over about a
+    proposal they have already been shown. The match is scoped to the current
+    day: the same proposal on a new day is news again (the user slept on it,
+    the tank may have been refilled) and has to be delivered. Dates are
+    compared as the local ``YYYY-MM-DD`` prefix of ``created_at`` so daylight
+    saving / UTC offsets can never shift a row into the wrong day.
+    """
+    today = now_local().date().isoformat()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM notifications "
+            "WHERE title = ? AND body = ? AND substr(created_at, 1, 10) = ? "
+            "LIMIT 1",
+            (title, body, today),
+        ).fetchone()
+    return row is not None
+
+
 def unread_notifications_count() -> int:
     with get_connection() as conn:
         row = conn.execute(

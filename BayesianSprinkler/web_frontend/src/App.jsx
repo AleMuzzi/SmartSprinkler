@@ -15,7 +15,7 @@ import { CisternCard, CisternWidget } from './components/SimulationView.jsx'
 import { SetupModal } from './components/SetupModal.jsx'
 import { NotificationBell } from './components/NotificationBell.jsx'
 import { WateringReportModal } from './components/WateringReportModal.jsx'
-import { getSettings, runInference, fetchWateringMode } from './services/api.js'
+import { runInference, fetchWateringMode } from './services/api.js'
 import {
   hasNotificationApi,
   raiseBrowserNotification,
@@ -45,7 +45,9 @@ export default function App() {
   const [appSettings, setAppSettings] = useState(() => loadSettings())
   const { espData, weather, espHealthy, serverHealthy, waterLowAlert, error, loading } = useEspData()
   const { plantStatuses, refetch: refetchPlantStatuses } = usePlantStatuses()
-  const { cistern, refill: refillCistern, refetch: refetchCistern, cisternError } = useCisternStatus(getSettings().bayesianUrl)
+  // Read the URL from state (refreshed by SettingsPanel's onSave) so a URL
+  // change re-runs the hook instead of keeping the value captured at mount.
+  const { cistern, refill: refillCistern, cisternError } = useCisternStatus(appSettings.bayesianUrl)
 
   // Apply theme (light/dark/system) to the document root
   useEffect(() => {
@@ -137,22 +139,24 @@ export default function App() {
     try {
       const res = await runInference()
       const watered = Object.keys(res.watered || {})
-      if (res.mode === 'notification') {
-        if (watered.length) {
-          // Dry-run: the proposal is already stored server-side, refresh so
-          // the bell and the toast fire right away instead of on next poll.
-          refreshNotifications()
-        } else {
-          showToast('Inferenza eseguita — nessuna pianta da annaffiare', 'success')
-        }
-      } else {
-        showToast(
-          watered.length
-            ? `Inferenza eseguita — ${watered.join(', ')} annaffiate`
-            : 'Inferenza eseguita — nessuna pianta da annaffiare',
-          'success',
-        )
+      const proposed = Object.keys(res.proposed || {})
+      if (proposed.length) {
+        // Dry-run / custom plan: the proposal is already stored server-side,
+        // refresh so the bell and the toast fire right away instead of on
+        // the next poll.
+        refreshNotifications()
       }
+      let message
+      if (watered.length && proposed.length) {
+        message = `Inferenza eseguita — ${watered.join(', ')} annaffiate, notifica per ${proposed.join(', ')}`
+      } else if (watered.length) {
+        message = `Inferenza eseguita — ${watered.join(', ')} annaffiate`
+      } else if (proposed.length) {
+        message = `Inferenza eseguita — proposta inviata per ${proposed.join(', ')}`
+      } else {
+        message = 'Inferenza eseguita — nessuna pianta da annaffiare'
+      }
+      showToast(message, 'success')
       refetchPlantStatuses()
     } catch (e) {
       showToast(`Inferenza fallita: ${e.message}`, 'error')
@@ -289,7 +293,16 @@ export default function App() {
 
         {activeTab === 'settings' && (
           <div className="grid md:grid-cols-2 gap-6">
-            <SettingsPanel onSave={() => { setAppSettings(loadSettings()); showToast('Settings saved', 'success') }} />
+            <SettingsPanel
+              onSave={() => {
+                setAppSettings(loadSettings())
+                showToast('Settings saved', 'success')
+                // Apply the new URL immediately instead of waiting for the
+                // next poll tick. The cistern hook re-runs on its own: its
+                // baseUrl now comes from the refreshed state above.
+                refetchPlantStatuses()
+              }}
+            />
             <FirmwareUpdatePanel onMessage={showToast} />
           </div>
         )}

@@ -64,6 +64,7 @@ ViewModel-based app with 4 tabs (Dashboard, Camera, Logs, System). It polls the 
 - Select a plant from a dropdown
 - Start/Stop irrigation via `POST /command` directly to the ESP, **or** route through the Bayesian server (toggle switch)
 - Monitor the cistern level, view the audit log (with errors), watch the live ESP camera, and receive water-low notifications
+- Receive watering proposals from the server's `notification` mode (in-app dialog when foregrounded, system notification when backgrounded — Android) and see a "Solo notifica" chip on the System tab
 - Configure internal (LAN) and external URL pairs per service in Settings — the app auto-switches based on the active Wi-Fi SSID
 
 ### [`BayesianSprinkler/`](BayesianSprinkler) — Python Bayesian server
@@ -76,6 +77,7 @@ FastAPI server that runs the autonomous decision loop:
 - **`POST /api/plants/manual-water`** — on-demand endpoint called by the mobile app: snapshots current conditions with `need_water=yes`, then triggers the ESP relay
 - **Cistern tracking** — the server tracks the water tank level (`/api/cistern`), deduces refills from the ESP `water_low_alert` sensor, and provides `POST /api/cistern/refill` for manual override
 - **Audit log** — every inference, command, and error is logged with a traceback (`/api/audit-log`, `GET`/`DELETE`/CSV export); errors are surfaced in the web UI instead of silently swallowed
+- **Watering modes** — `automatic` (waters as usual), `notification` (the cycle computes the same doses but never commands the ESP: a proposal is stored instead) or `custom` (per-plant plan mixing both). Identical proposals are deduplicated **within the same day**, the history is capped at 200 rows, and the badge counts rows that were neither opened nor read (`/api/notifications`, `/api/service/watering-mode`)
 - **OTA relay** — `POST /api/esp/ota` streams a firmware `.bin` upload on to the ESP's `/update` (with audit logging), and `GET /api/esp/version` relays the installed firmware version read from the ESP `/health` endpoint
 - **`refine_weights.py`** — Bayesian parameter estimation with Dirichlet prior, blends expert CPTs with collected data to refine the model over time
 
@@ -117,6 +119,12 @@ FastAPI server that runs the autonomous decision loop:
 cd BayesianSprinkler
 uv sync
 uv run pytest          # full suite: BN, API, ESP integration, firmware API contract
+
+cd web_frontend
+npm test               # vitest — health-badge reducer
+
+cd smartsprinkler_app
+flutter test           # watering report + water-alert notification service
 ```
 
 The firmware API contract tests (`tests/test_firmware_api_contract.py`) emulate Mongoose's chunked HTTP send against the exact `/status`, `/health`, and `/command` schemas, so the server client fails loudly if the ESP ever regresses to a truncated/invalid JSON body.

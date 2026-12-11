@@ -90,7 +90,9 @@ export function SetupModal({ onComplete, onPreview }) {
 
         <OptionGroup
           title="Modalità di innaffiatura"
-          options={WATERING_OPTIONS}
+          // "custom" needs the per-plant matrix, which lives in Settings —
+          // the wizard only offers the two whole-system modes.
+          options={WATERING_OPTIONS.filter((opt) => opt.value !== 'custom')}
           value={wateringMode}
           onChange={setWateringMode}
         />

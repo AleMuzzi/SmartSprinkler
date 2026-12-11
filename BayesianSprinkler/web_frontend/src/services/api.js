@@ -263,15 +263,28 @@ export async function fetchWateringMode() {
   const res = await fetchWithTimeout(`${bayesianUrl}/api/service/config`)
   if (!res.ok) throw new Error(`Watering mode fetch failed: ${res.status}`)
   const data = await res.json()
-  return data.config?.watering_mode === 'notification' ? 'notification' : 'automatic'
+  const mode = data.config?.watering_mode
+  return mode === 'notification' || mode === 'custom' ? mode : 'automatic'
 }
 
-export async function setWateringMode(mode) {
+// The per-plant plan is persisted as a JSON blob in service_config.
+export function parseWateringPlan(raw) {
+  if (!raw) return {}
+  try {
+    const plan = JSON.parse(raw)
+    return plan && typeof plan === 'object' ? plan : {}
+  } catch {
+    return {}
+  }
+}
+
+export async function setWateringMode(mode, plan) {
   const { bayesianUrl } = getSettings()
+  const body = mode === 'custom' && plan ? { mode, plan } : { mode }
   const res = await fetchWithTimeout(`${bayesianUrl}/api/service/watering-mode`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode }),
+    body: JSON.stringify(body),
   })
   if (!res.ok) throw new Error(`Watering mode save failed: ${res.status}`)
   return res.json()
