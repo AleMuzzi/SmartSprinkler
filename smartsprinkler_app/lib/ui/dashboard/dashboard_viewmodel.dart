@@ -43,6 +43,14 @@ class DashboardViewModel extends ChangeNotifier {
   bool _servicePaused = false;
   bool get servicePaused => _servicePaused;
 
+  /// Watering mode as configured on the server: ``automatic`` waters on the
+  /// hourly cycle, ``notification`` only proposes doses (dry-run) and the
+  /// app/portal are notified instead. Read-only here — the switch lives in
+  /// the portal settings.
+  String _wateringMode = 'automatic';
+  String get wateringMode => _wateringMode;
+  bool get notificationMode => _wateringMode == 'notification';
+
   DashboardViewModel() {
     _initDefaultPlants();
     // Defer initial fetches to next event loop to avoid blocking UI on startup
@@ -273,7 +281,11 @@ class DashboardViewModel extends ChangeNotifier {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
         final config = json['config'] as Map<String, dynamic>? ?? {};
         _servicePaused = config['paused'] == '1';
-        debugPrint('[_fetchServiceConfig] paused: $_servicePaused');
+        final mode = config['watering_mode'];
+        if (mode is String && mode.isNotEmpty) {
+          _wateringMode = mode;
+        }
+        debugPrint('[_fetchServiceConfig] paused: $_servicePaused mode: $_wateringMode');
       }
     } catch (e) {
       log('Service config fetch error: $e');

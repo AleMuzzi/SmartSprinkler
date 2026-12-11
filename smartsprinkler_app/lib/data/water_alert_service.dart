@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ui';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
@@ -192,6 +192,25 @@ class WaterAlertService {
       ),
       onDidReceiveNotificationResponse: _onNotificationTapped,
     );
+
+    // App launched from a *terminated* state by tapping a proposal: the tap
+    // callback above only fires while the app is alive, so the payload of the
+    // launching notification comes through the launch details instead. The
+    // dialog waits for the first frame because the navigator must exist.
+    try {
+      final launchDetails =
+          await _notifications.getNotificationAppLaunchDetails();
+      final response = launchDetails?.didNotificationLaunchApp == true
+          ? launchDetails?.notificationResponse
+          : null;
+      if (response != null && (response.payload ?? '').isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _onNotificationTapped(response);
+        });
+      }
+    } catch (e) {
+      debugPrint('Notification launch details error: $e');
+    }
 
     // Set up handler for 'showNotification' from background isolate
     _service.on('showNotification').listen((_) {
