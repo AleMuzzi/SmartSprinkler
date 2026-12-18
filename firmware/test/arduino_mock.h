@@ -1,20 +1,31 @@
 #ifndef ARDUINO_MOCK_H
 #define ARDUINO_MOCK_H
 
+// Host-side (native) doubles for the Arduino core API.
+//
+// On a real target build the genuine Arduino core wins: the mock layer is
+// compiled out below, because redefining pinMode()/digitalWrite()/delay()
+// alongside <Arduino.h> would be a redefinition error. The header is still
+// included by the test suites (spec §3.5) so the same test files compile
+// both against the mock (future `env:native`) and against the ESP32 core.
+#ifndef ARDUINO
+
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <cstdio>
 #include <map>
 #include <stdexcept>
+#include <type_traits>
 
 typedef uint8_t byte;
 typedef uint16_t word;
 
-// Pin state tracking for tests
-extern int _mock_pin_modes[40];
-extern int _mock_pin_values[40];
-extern int _mock_pin_mode_count;
+// Pin state tracking for tests (inline so both the test translation unit
+// and the firmware sources under test can include this header).
+inline int _mock_pin_modes[40] = {};
+inline int _mock_pin_values[40] = {};
+inline int _mock_pin_mode_count = 0;
 
 enum PinMode { INPUT, OUTPUT, INPUT_PULLUP };
 enum PinState { LOW = 0, HIGH = 1 };
@@ -51,7 +62,7 @@ public:
     void setDebugOutput(bool) {}
 };
 
-extern SerialMock Serial;
+inline SerialMock Serial;
 
 // Arduino String class mock
 class String {
@@ -80,7 +91,7 @@ public:
     std::string data_;
 };
 
-int strcmp(const String& a, const String& b) {
+inline int strcmp(const String& a, const String& b) {
     return a.data_.compare(b.data_);
 }
 
@@ -104,9 +115,7 @@ public:
         }
         return "Unknown";
     }
-    static DeserializationError InvalidInput;
 };
-inline DeserializationError DeserializationError::InvalidInput = {DeserializationError::InvalidInput};
 
 class JsonDocument {
 public:
@@ -126,11 +135,23 @@ public:
         JsonObject(bool v) : _is_bool(true), _bool_val(v), _null(false) {}
 
         operator String() const { return _value; }
-        String as<String>() const { return _value; }
+        // Type-directed accessors: the previous inline `as<String>()`
+        // specializations were ill-formed (explicit specialization inside a
+        // non-template class) and never compiled anywhere.
+        template <typename T>
+        T as() const {
+            if constexpr (std::is_same_v<T, String>) return _value;
+            else if constexpr (std::is_same_v<T, int>) return _is_int ? _int_val : 0;
+            else if constexpr (std::is_same_v<T, bool>) return _is_bool ? _bool_val : false;
+            else return T();
+        }
         String asString() const { return _value; }
-        int as<int>() const { return _is_int ? _int_val : 0; }
-        bool is<int>() const { return _is_int; }
-        bool is<bool>() const { return _is_bool; }
+        template <typename T>
+        bool is() const {
+            if constexpr (std::is_same_v<T, int>) return _is_int;
+            else if constexpr (std::is_same_v<T, bool>) return _is_bool;
+            else return false;
+        }
         bool isNull() const { return _null; }
     };
 
@@ -184,11 +205,11 @@ public:
     String macAddress() { return String("00:00:00:00:00:00"); }
     String localIP() { return String("0.0.0.0"); }
 };
-extern WiFiClass WiFi;
+inline WiFiClass WiFi;
 
 // Timing
-extern unsigned long _mock_millis;
-unsigned long millis() { return _mock_millis; }
+inline unsigned long _mock_millis = 0;
+inline unsigned long millis() { return _mock_millis; }
 
 // Hash table placeholder (not used in model tests)
 template<typename K, typename V>
@@ -201,5 +222,7 @@ public:
 
 template<typename K, typename V>
 class HashtableExt : public Hashtable<K, V> {};
+
+#endif // ARDUINO
 
 #endif // ARDUINO_MOCK_H

@@ -335,6 +335,68 @@ export async function fetchCharts({ startDate = null, endDate = null, bucket = '
   return res.json()
 }
 
+// ── Grow light (docs/smart_lighting_implementation.md §4.5) ────────────
+// Always through the centralised client (base URL from settings), never a
+// raw fetch, so the resolved-URL fix stays in one place.
+
+export async function fetchLightingStatus() {
+  const { bayesianUrl } = getSettings()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/lighting/status`)
+  if (!res.ok) throw new Error(`Lighting status fetch failed: ${res.status}`)
+  return res.json()
+}
+
+// Partial config update: only the fields present in ``patch`` are merged
+// server-side, so the settings panel can save the illumination block alone.
+export async function setLightingConfig(patch) {
+  const { bayesianUrl } = getSettings()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/lighting/config`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!res.ok) {
+    let msg = `Lighting config save failed: ${res.status}`
+    try {
+      const body = await res.json()
+      if (body?.detail) msg = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)
+    } catch { /* keep the status-based message */ }
+    throw new Error(msg)
+  }
+  return res.json()
+}
+
+// Manual override from the panel: {clear:true} returns to automatic, any
+// other call needs ``on`` plus the brightness the slider commands.
+export async function lightingOverride({ clear = false, on = null, percent = null, expiresAt = null } = {}) {
+  const { bayesianUrl } = getSettings()
+  const body = { clear }
+  if (!clear) {
+    body.on = on
+    if (percent !== null && percent !== undefined) body.percent = percent
+    if (expiresAt) body.expiresAt = expiresAt
+  }
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/lighting/override`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) throw new Error(`Lighting override failed: ${res.status}`)
+  return res.json()
+}
+
+export async function fetchLightingHistory({ startDate = null, endDate = null, limit = 2000 } = {}) {
+  const { bayesianUrl } = getSettings()
+  const params = new URLSearchParams()
+  if (startDate) params.set('start_date', startDate)
+  if (endDate) params.set('end_date', endDate)
+  if (limit) params.set('limit', String(limit))
+  const qs = params.toString()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/lighting/history${qs ? '?' + qs : ''}`)
+  if (!res.ok) throw new Error(`Lighting history fetch failed: ${res.status}`)
+  return res.json()
+}
+
 export const PLANTS = [
   { id: 'habanero', label: 'Habanero' },
   { id: 'naga_morich', label: 'Naga Morich' },

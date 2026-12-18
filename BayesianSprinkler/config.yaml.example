@@ -52,6 +52,51 @@ cistern_capacity_ml: 30000
 # Hours (local, 0-23) during which the autonomous loop is allowed to water.
 # Plants outside these hours are logged but skipped, regardless of the BN.
 watering_allowed_hours: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 19, 20, 21, 22, 23]
+# ── Grow light (docs/smart_lighting_implementation.md §4) ──────────────
+# The portal settings panel owns useLocation / profile_mode / profile at
+# runtime (they are stored in service_config and override this block).
+# seasonal_windows are MM-DD start dates: a window ends the day before the
+# next start and OVERWINTERING wraps the year (1 Nov → 28/29 Feb), which
+# makes 29 Feb → 1 Mar the rotation edge. Dates below are for Montecchio
+# Emilia (RE), the current install site.
+lighting:
+  useLocation: indoor          # indoor | outdoor (outdoor = automatic suspended)
+  profile_mode: auto           # auto (seasonal rotation) | manual
+  profile: ADULT_VEGETATIVE    # only used when profile_mode = manual
+  timezone: Europe/Rome
+  longitude: 10.72             # Montecchio Emilia (RE) — solar-noon centre
+  tz_longitude: 15.0           # Europe/Rome standard meridian
+  photoperiod_start: ""        # "" = solar noon; otherwise "HH:MM" local
+  photoperiod_hours: 15        # default duration when a profile omits it
+  ramp_minutes: 20             # soft-start / soft-stop ramp (non-blocking)
+  temp_derating_start_c: 30    # above this the intensity ramps down…
+  temp_emergency_c: 34         # …to zero here (thermal protection)
+  temp_resume_c: 29            # hysteresis: recovery only below this
+  driver_max_percent: 100      # hardware cap on the Vactrol PWM
+  profiles:
+    ADULT_VEGETATIVE:          # Mar–May (crescita / mantenimento)
+      photoperiod_hours: 15
+      intensity_percent: 80
+      intensity_range: [75, 85]
+    FLOWERING_FRUITING:        # Jun–Oct (fioritura e frutti)
+      photoperiod_hours: 15
+      intensity_percent: 95
+      intensity_range: [85, 100]
+    OVERWINTERING:             # Nov–Feb (svernamento)
+      photoperiod_hours: 11
+      intensity_percent: 50
+      intensity_range: [40, 60]
+  seasonal_windows:
+    OVERWINTERING: "11-01"
+    ADULT_VEGETATIVE: "03-01"
+    FLOWERING_FRUITING: "06-01"
+# ── Google Smart Home (docs/smart_lighting_implementation.md §6) ───────
+# Optional: without credentials the /api/google-home/* endpoints answer
+# 400 and everything else keeps working. Prefer the GOOGLE_HOME_CLIENT_ID /
+# GOOGLE_HOME_CLIENT_SECRET environment variables in production.
+google_home:
+  client_id: ${GOOGLE_HOME_CLIENT_ID}
+  client_secret: ${GOOGLE_HOME_CLIENT_SECRET}
 plants:
   # Wiring reference — soil sensors on the Arduino Nano:
   #   sensor_index 0 → Nano A0

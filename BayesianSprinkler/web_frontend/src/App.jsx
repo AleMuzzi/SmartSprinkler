@@ -7,11 +7,12 @@ import { ControlPanel } from './components/ControlPanel.jsx'
 import { SettingsPanel } from './components/SettingsPanel.jsx'
 import { FirmwareUpdatePanel } from './components/FirmwareUpdatePanel.jsx'
 import { CameraPanel } from './components/CameraPanel.jsx'
+import { LightingPanel } from './components/LightingPanel.jsx'
 import { AuditLog } from './components/AuditLog.jsx'
 import { ChartsView } from './components/ChartsView.jsx'
 import { HealthBar } from './components/StatusBadge.jsx'
 import { SimulationView } from './components/SimulationView.jsx'
-import { CisternCard, CisternWidget } from './components/SimulationView.jsx'
+import { CisternWidget } from './components/SimulationView.jsx'
 import { SetupModal } from './components/SetupModal.jsx'
 import { NotificationBell } from './components/NotificationBell.jsx'
 import { WateringReportModal } from './components/WateringReportModal.jsx'
@@ -47,7 +48,7 @@ export default function App() {
   const { plantStatuses, refetch: refetchPlantStatuses } = usePlantStatuses()
   // Read the URL from state (refreshed by SettingsPanel's onSave) so a URL
   // change re-runs the hook instead of keeping the value captured at mount.
-  const { cistern, refill: refillCistern, cisternError } = useCisternStatus(appSettings.bayesianUrl)
+  const { cistern, refill: refillCistern } = useCisternStatus(appSettings.bayesianUrl)
 
   // Apply theme (light/dark/system) to the document root
   useEffect(() => {
@@ -233,14 +234,8 @@ export default function App() {
               <TelemetryPanel espData={espData} weather={weather} />
             )}
 
-            {/* Cistern — production status, always shown outside the simulator */}
-            <CisternCard
-              levelMl={cistern.levelMl}
-              capacityMl={cistern.capacityMl}
-              lowAlert={cistern.waterLowAlert}
-              onRefill={handleCisternRefill}
-              error={cisternError}
-            />
+            {/* Grow light — profile, photoperiod and manual override (§5.1) */}
+            <LightingPanel onMessage={showToast} />
 
             {/* Bayesian insights — served by the same backend as the badge */}
             {!serverHealthy ? null : (

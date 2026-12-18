@@ -293,6 +293,172 @@ Marks every notification as read — used by "mark all as read".
 
 ---
 
+### `GET /api/lighting/status`
+
+Live grow-light decision (spec `docs/smart_lighting_implementation.md` §4.5). Recomputed on every call from the effective config, the current time, the ambient temperature and any active override — it never waits for the scheduler.
+
+**Tags:** `Lighting`
+
+**Response** `200 OK`
+
+```json
+{
+  "mode": "auto",
+  "state": "active",
+  "decision": "Accesa — fotoperiodo",
+  "profile": "FLOWERING_FRUITING",
+  "profile_label": "Fioritura e frutti",
+  "profile_mode": "auto",
+  "profile_source": "seasonal_rotation",
+  "next_switch_at": "2026-11-01T00:00:00",
+  "useLocation": "indoor",
+  "autoSuppressed": false,
+  "reason": null,
+  "autoEnabled": true,
+  "photoperiod_start": "08:12",
+  "photoperiod_end": "23:12",
+  "inPhotoperiod": true,
+  "basePercent": 95,
+  "targetPercent": 95,
+  "thermalState": "normal",
+  "emergencyActive": false,
+  "temperature_c": 27.4,
+  "rampMinutes": 20,
+  "relay": true,
+  "currentPercent": 95,
+  "pwm": 0,
+  "timeSynced": true,
+  "override": null,
+  "syncPending": false,
+  "config": {"useLocation": "indoor", "profile_mode": "auto"}
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `mode` / `state` | Effective mode (`auto` \| `manual` \| `off`) and machine state (`active`, `off`, `override`, `suspended`, `thermal_throttle`, `emergency_off`) |
+| `profile_source` | `seasonal_rotation`, `config` (manual profile from settings) or `manual` (panel/Google override in charge) |
+| `next_switch_at` | Local datetime of the next seasonal rotation (`null` unless `profile_mode: auto`) |
+| `autoSuppressed` | `true` when `useLocation: outdoor` — only the **automatic** side is suspended; manual commands and Google Home still work |
+| `photoperiod_start` / `photoperiod_end` | Effective window for today (solar-noon centred unless `photoperiod_start` is set; wraps midnight) |
+| `relay` / `currentPercent` / `pwm` | What the ESP last reported about the physical light (falls back to the computed target when the ESP has no `light` block yet) |
+| `override` | `{source, on, percent, expiresAt}` or `null` |
+| `syncPending` | The config was saved server-side but the last `POST /light` to the ESP failed — retried on the next cycle |
+| `config` | Effective lighting config (the settings form is pre-filled from it) |
+
+---
+
+### `POST /api/lighting/config`
+
+Partial update of the lighting config (§4.4). Only the fields present in the payload are merged over the current config, so the portal can save a single block. Persisted in `service_config` and pushed to the ESP on the next cycle (`syncPending` flags a failed push).
+
+**Tags:** `Lighting`
+
+**Request Body** (all fields optional — send only what changed)
+
+```json
+{
+  "useLocation": "indoor",
+  "profile_mode": "manual",
+  "profile": "FLOWERING_FRUITING",
+  "photoperiod_start": "08:30",
+  "photoperiod_hours": 15,
+  "ramp_minutes": 20,
+  "temp_derating_start_c": 30,
+  "temp_emergency_c": 34,
+  "temp_resume_c": 29,
+  "driver_max_percent": 100
+}
+```
+
+| Field | Constraints |
+|-------|-------------|
+| `useLocation` | `indoor` \| `outdoor` — `outdoor` sets `autoSuppressed: true` and stops only the scheduled ignition |
+| `profile_mode` | `auto` (seasonal rotation) \| `manual` |
+| `profile` | `ADULT_VEGETATIVE` \| `FLOWERING_FRUITING` \| `OVERWINTERING` — required when `profile_mode: manual` |
+| `photoperiod_start` | `HH:MM` (`00:00`–`23:59`); empty/omitted = solar noon |
+| `photoperiod_hours` | 1–24 · `ramp_minutes` 1–240 |
+| `temp_*_c` | Thermal hysteresis, must stay ordered: `temp_resume_c` < `temp_derating_start_c` < `temp_emergency_c` |
+| `seasonal_windows` | `{profile: "MM-DD"}` rotation start dates; `profiles` patches per-profile photoperiod/intensity |
+
+**Responses:** `200 OK` → the same body as `GET /api/lighting/status`; `422` on invalid values (unknown enum, bad `HH:MM`, out-of-range numbers, unordered thresholds).
+
+---
+
+### `POST /api/lighting/override`
+
+Manual override from the portal panel (§4.5) or Google Home (§6.4). Overrides win over the automatic intent but **never** over thermal protection, and they are accepted even when `useLocation: outdoor`.
+
+**Tags:** `Lighting`
+
+**Request Body**
+
+```json
+{"clear": false, "on": true, "percent": 60, "expiresAt": "2026-06-01T18:00:00"}
+```
+
+| Field | Description |
+|-------|-------------|
+| `clear` | `true` → drop the override and return to the automatic behaviour |
+| `on` | Required unless `clear`; `false` forces `percent: 0` |
+| `percent` | 0–100 brightness (defaults to the last known level when omitted on `on: true`) |
+| `expiresAt` | Optional ISO datetime: on expiry the light falls back to the previous mode (naive values are local time) |
+
+**Response** `200 OK` → the updated `GET /api/lighting/status` payload. `422` when `on` is missing and `clear` is not set.
+
+---
+
+### `GET /api/lighting/history`
+
+Grow-light history, ascending, scoped to a date range — the source for the "Grow light intensity (%)" chart.
+
+**Tags:** `Lighting`
+
+**Query:** `start_date`, `end_date` (`YYYY-MM-DD`), `limit` (default `2000`)
+
+**Response** `200 OK`
+
+```json
+{"history": [{"id": 12, "timestamp": "2026-06-01 12:00:00", "mode": "auto", "profile": "FLOWERING_FRUITING", "currentPercent": 95, "targetPercent": 95, "relay": true, "state": "active", "temperature_c": 27.4, "reason": "…"}]}
+```
+
+---
+
+### `POST /api/google-home/sync` · `POST /api/google-home/query` · `POST /api/google-home/execute`
+
+Google Smart Home fulfillment (§6). One dimmable device — **"Sole"** (`action.devices.types.LIGHT`, traits `OnOff` + `Brightness`), `agentUserId: smartsprinkler-user`.
+
+**Tags:** `Google Home`
+
+All three take the standard Google envelope:
+
+```json
+{"requestId": "abc123", "intent": "action.devices.EXECUTE", "payload": {"commands": [{"ids": ["sole"], "execution": [{"command": "action.devices.commands.OnOff", "params": {"on": true}}]}]}}
+```
+
+| Intent | Behaviour |
+|--------|-----------|
+| `SYNC` | Returns the device list; `willReportState: false` (state comes from the next QUERY — prototype, no HomeGraph) |
+| `QUERY` | Last known state from the server-side cache: `{on, brightness, online}`; `online` follows the last ESP poll (stale beyond `max(esp.poll_interval, 120 s)` → `false`) |
+| `EXECUTE` | `OnOff` / `BrightnessAbsolute` (0–100) → manual override with `source: "google"`, pushed to the ESP via `POST /light`. A failed push answers `deviceOffline` while keeping the server state (retried next cycle); unknown commands / bad params → `protocolError` |
+
+Notes: `useLocation: outdoor` never blocks Google (§6.4). Envelope errors (missing `requestId`, wrong intent, empty `commands`) → `400`. If an `Authorization: Bearer <token>` header is present it must be a valid, unexpired access token (`401` otherwise); Google's fulfillment does not send it, so an absent header is accepted.
+
+**OAuth account linking (§6.3)** — single user, in-memory tokens, no DB:
+
+1. **Configure credentials** — set the `GOOGLE_HOME_CLIENT_ID` / `GOOGLE_HOME_CLIENT_SECRET` env vars (or `google_home.client_id/client_secret` in `config.yaml`). Without them every endpoint answers `400`.
+2. **Authorize** — the Actions Console "Account linking" section points at:
+   `GET /api/google-home/authorize?response_type=code&client_id=…&redirect_uri=…&state=…`
+   → `302` redirect to `redirect_uri?code=<one-shot code>&state=…` (codes expire after 120 s, single use). `400` on `unsupported_response_type` / unknown `client_id`.
+3. **Token** — `POST /api/google-home/token` (form-encoded):
+   `grant_type=authorization_code` + `code` + `client_id` + `client_secret` → `{access_token, token_type: "Bearer", expires_in: 3600, refresh_token}`;
+   `grant_type=refresh_token` → a new access token (same refresh token). Wrong client secret → `401`; expired/used code → `400 invalid_grant`.
+4. **Test** — in Actions Console *Test*: "Ok Google, accendi Sole" → override `source: google` → `POST /light`; "dimmera Sole al 50 %" → `brightness: 50`; "spegni Sole" → `on: false` in QUERY.
+
+> The fulfillment URL must be reachable over **HTTPS** from Google — use a `cloudflared` tunnel (see the repo README) or another reverse proxy; `http://` endpoints are rejected by the console.
+
+---
+
 ### `GET /api/health`
 
 Health check endpoint.

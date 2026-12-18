@@ -5,18 +5,22 @@
 #include <WiFi.h>
 #include <utils/string.h>
 #include <utils/time.h>
+#include <time.h>  // localtime_r for the grow-light photoperiod window
 
 #include <U8g2lib.h>
 
 #include "model/command.h"
 #include "model/status.h"
 #include "model/route.h"
+#include "model/light_command.h"
 #include "sensors/actuator.h"
 
 #include "camera.h"
 #include "sensors/temp_humidity_sensor.h"
 #include "services/CommandManager.h"
+#include "services/LightController.h"
 #include "utils/hashtable_ext.h"
+#include "utils/servo_angle.h"
 
 #include <ESP32Servo.h>
 #include <HardwareSerial.h>
@@ -47,8 +51,18 @@ extern "C" const char FW_IMAGE_VERSION_MARKER[];
 #define PIN_PUMP_RELAY 12
 #define PIN_ROTARY_SERVO 13
 
-#define SERVO_MIN_US 500
-#define SERVO_MAX_US 2500
+// Grow light (docs/smart_lighting_implementation.md §1): GPIO 2 drives the
+// lamp relay, GPIO 3 the Vactrol PWM via LEDC. GPIO 3 is the UART0 RX pin:
+// the LEDC output owns it and the RX line is never read, so the only
+// constraint is keeping the USB-TTL adapter unplugged while the dimmer
+// runs (its TX idles high and would fight the PWM). GPIO 4 is the camera
+// flash LED — hard-wired, so it is forced LOW in setup() to stay off.
+#define PIN_LIGHT_RELAY 2
+#define PIN_LIGHT_VACTROL_PWM 3
+#define PIN_CAMERA_FLASH_LED 4
+
+// SERVO_MIN_US / SERVO_MAX_US moved to utils/servo_angle.h so the native
+// unit tests can link the same pulse-width math.
 #define SERVOFreq 50
 
 #define ROTARY_DELTA_DEG 19.0f
@@ -100,6 +114,7 @@ Hashtable<String, Route> routes;
 
 const Actuator water_pump(PIN_PUMP_RELAY);
 Servo rotary_servo;
+LightController light_controller;
 
 Target::Value active_target = Target::NAGA_MORICH;
 int rotary_current_position = 0;
@@ -146,6 +161,13 @@ void log_event_details(const char* category, const char* level, const char* even
     Serial.printf("[%s] %s\n", event, message);
 }
 
+// LightController log sink: routes controller events (state transitions,
+// thermal protections, fail-safes) into the ESP event log under the
+// "lighting" category, which the backend forwards to /api/esp/events.
+void light_log(const char* level, const char* event, const char* message) {
+    log_event("lighting", level, event, message);
+}
+
 static const char* reset_reason_str() {
     switch (esp_reset_reason()) {
         case ESP_RST_POWERON:   return "power_on";
@@ -168,7 +190,6 @@ bool process_command(const std::shared_ptr<Command> &command, String& error_msg)
 void plant_to_servo(Target::Value target);
 const char* target_to_string(Target::Value target);
 void read_nano_soil_moistures();
-int servo_degrees_to_us(float degrees);
 void begin_calibration();
 void tick_calibration();
 void move_servo_to_position(int position);
@@ -185,6 +206,9 @@ void setup_command_routes();
 void register_crash_handler();
 void log_previous_crash();
 
+// Unit-test builds (pio test) provide their own setup()/loop() entry
+// points inside each test suite — keep the firmware ones out of the link.
+#ifndef PIO_UNIT_TESTING
 void setup() {
     Serial.begin(115200);
     Serial.setDebugOutput(true);
@@ -258,6 +282,18 @@ void setup() {
 
     water_pump.switch_off();
 
+    // Grow light fail-safe boot: relay OFF, PWM at lamp-off, automatic
+    // ignition disabled until the backend pushes POST /light (spec §1).
+    // Camera flash LED (GPIO 4) first: it is hard-wired to the LED, so
+    // holding it LOW is the only software way to keep it dark (§1).
+    pinMode(PIN_CAMERA_FLASH_LED, OUTPUT);
+    digitalWrite(PIN_CAMERA_FLASH_LED, LOW);
+#ifdef WITH_PCB
+    light_controller.begin(PIN_LIGHT_RELAY, PIN_LIGHT_VACTROL_PWM, true, light_log);
+#else
+    light_controller.begin(PIN_LIGHT_RELAY, PIN_LIGHT_VACTROL_PWM, false, light_log);
+#endif
+
     rotary_servo.attach(PIN_ROTARY_SERVO, SERVO_MIN_US, SERVO_MAX_US);
     Serial.println("Rotary servo attached (GPIO 13)");
 
@@ -323,8 +359,28 @@ void loop() {
     event_publisher.tick();
     handle_serial_command();
 
+    // Grow light: feed the local clock (NTP with server fallback, same
+    // source as EventLog) and the ambient reading, then tick the
+    // non-blocking light state machine. Never delay() inside it.
+    {
+        const bool light_synced = event_log.timeSynced();
+        const uint32_t light_epoch = event_log.epochSec();
+        uint16_t light_minutes = 0;
+        if (light_epoch > 0) {
+            const time_t t = static_cast<time_t>(light_epoch);
+            struct tm tmv;
+            if (localtime_r(&t, &tmv) != nullptr) {
+                light_minutes = static_cast<uint16_t>(tmv.tm_hour * 60 + tmv.tm_min);
+            }
+        }
+        light_controller.set_clock(light_epoch, light_minutes, light_synced);
+        light_controller.set_temperature(air_temperature);
+        light_controller.update(static_cast<uint32_t>(millis()));
+    }
+
     delay(10);
 }
+#endif // PIO_UNIT_TESTING
 
 static void sendCorsJson(MongooseHttpServerRequest *req, int code, const char *content) {
     auto *resp = req->beginResponseStream();
@@ -460,6 +516,54 @@ void setup_command_routes() {
                     sendCorsJson(req, 400, (String(R"({"status":"error","error_code":"invalid_command","message":")") + error_msg + "\"}").c_str());
                 }
             });
+    routes.put("/light", Route{
+                .http_method = HTTP_POST,
+                .from_json = LightCommand::from_json,
+                .handler = [](MongooseHttpServerRequest *req, const std::shared_ptr<ICanBeDeserialized>& command) {
+                    const auto light_cmd = std::static_pointer_cast<LightCommand>(command);
+
+                    if (light_cmd->getType() != "LightCommand") {
+                        reply_invalid_payload(req);
+                        return;
+                    }
+
+                    // The backend owns the growth profile / seasonal
+                    // rotation: the ESP only receives the already-resolved
+                    // window, target and fail-safe flag (spec §3.4).
+                    LightController::Config cfg;
+                    const char* mode = light_cmd->get_mode();
+                    if (strcmp(mode, "auto") == 0) {
+                        cfg.mode = LightController::Mode::AUTO;
+                    } else if (strcmp(mode, "manual") == 0) {
+                        cfg.mode = LightController::Mode::MANUAL;
+                    } else {
+                        cfg.mode = LightController::Mode::OFF;
+                    }
+                    cfg.auto_enabled = light_cmd->get_auto_enabled();
+                    cfg.target_percent = light_cmd->get_target_percent();
+                    uint16_t start_min = 0;
+                    uint16_t end_min = 0;
+                    LightController::parse_hh_mm(light_cmd->get_photoperiod_start(), start_min);
+                    LightController::parse_hh_mm(light_cmd->get_photoperiod_end(), end_min);
+                    cfg.photoperiod_start_min = start_min;
+                    cfg.photoperiod_end_min = end_min;
+                    cfg.ramp_minutes = static_cast<uint8_t>(light_cmd->get_ramp_minutes());
+                    cfg.has_override_expiry = light_cmd->has_override_expiry();
+                    cfg.override_expires_epoch = light_cmd->get_override_expires_at();
+                    light_controller.configure(cfg);
+
+                    const String details =
+                        String("{\"mode\":\"") + light_cmd->get_mode() +
+                        "\",\"autoEnabled\":" + (light_cmd->get_auto_enabled() ? "true" : "false") +
+                        ",\"targetPercent\":" + String(light_cmd->get_target_percent(), 1) +
+                        ",\"photoperiodStart\":\"" + light_cmd->get_photoperiod_start() +
+                        "\",\"photoperiodEnd\":\"" + light_cmd->get_photoperiod_end() +
+                        "\",\"rampMinutes\":" + String(light_cmd->get_ramp_minutes()) + "}";
+                    log_event_details("lighting", "info", "light_config",
+                                      "Light config received", details.c_str());
+                    sendCorsJson(req, 200, R"({"status":"ok"})");
+                }
+            });
     routes.put("/status", Route{
                 .http_method = HTTP_GET,
                 .from_json = nullptr,
@@ -481,6 +585,27 @@ void setup_command_routes() {
                     status.put("camera_url", (WiFiAddr + ":81/stream").c_str());
 
                     String statusJson = hashtable_to_string(status);
+
+                    // Nested `light` object (spec §3.4): hashtable_to_string
+                    // only emits flat quoted values, so the object is spliced
+                    // in before the closing brace. The backend reads `light`
+                    // as a dict (relay/currentPercent/appliedPwm/timeSynced).
+                    const String lightJson =
+                        String("{") +
+                        "\"relay\":\"" + (light_controller.relay_on() ? "on" : "off") + "\"," +
+                        "\"currentPercent\":" + String(light_controller.current_percent(), 1) + "," +
+                        "\"targetPercent\":" + String(light_controller.effective_target_percent(), 1) + "," +
+                        "\"appliedPwm\":" + String(light_controller.applied_pwm()) + "," +
+                        "\"state\":\"" + light_controller.state_name() + "\"," +
+                        "\"mode\":\"" + light_controller.mode_name() + "\"," +
+                        "\"autoEnabled\":" + (light_controller.auto_enabled() ? "true" : "false") + "," +
+                        "\"timeSynced\":" + (light_controller.time_synced() ? "true" : "false") +
+                        "}";
+                    statusJson.remove(statusJson.length() - 1);  // drop trailing '}'
+                    statusJson += ",\"light\":";
+                    statusJson += lightJson;
+                    statusJson += "}";
+
                     sendCorsJson(req, 200, statusJson.c_str());
                 }
             });
@@ -496,11 +621,6 @@ void setup_command_routes() {
 
 void reply_invalid_payload(MongooseHttpServerRequest *req) {
     sendCorsJson(req, 400, R"({"status":"error","error_code":"invalid_payload","message":"Invalid payload type"})");
-}
-
-int servo_degrees_to_us(float degrees) {
-    const float range_us = SERVO_MAX_US - SERVO_MIN_US;
-    return SERVO_MIN_US + static_cast<int>((degrees / 180.0f) * range_us);
 }
 
 float servo_position_to_degrees(int position) {

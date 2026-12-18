@@ -34,6 +34,43 @@ flow_rate_ml_per_min: 1380
 # refills the tank).
 cistern_capacity_ml: 30000
 watering_allowed_hours: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 19, 20, 21, 22, 23]
+# Grow light (relay + Vactrol). Deterministic growth profiles with seasonal
+# rotation for Capsicum in Montecchio Emilia (RE) — see
+# docs/smart_lighting_implementation.md §4. service_config key
+# ``lighting_config`` overrides any of these fields at runtime (the portal
+# persists the user's choices there).
+lighting:
+  useLocation: indoor          # indoor | outdoor (portal setting; outdoor = automatic suspended)
+  profile_mode: auto           # auto (seasonal rotation) | manual
+  profile: ADULT_VEGETATIVE    # only used when profile_mode = manual
+  timezone: Europe/Rome
+  longitude: 10.72             # Montecchio Emilia (RE) — solar-noon centre
+  tz_longitude: 15.0           # Europe/Rome standard meridian
+  profiles:
+    ADULT_VEGETATIVE:
+      photoperiod_hours: 15
+      intensity_percent: 80
+      intensity_range: [75, 85]
+    FLOWERING_FRUITING:
+      photoperiod_hours: 15
+      intensity_percent: 95
+      intensity_range: [85, 100]
+    OVERWINTERING:
+      photoperiod_hours: 11
+      intensity_percent: 50
+      intensity_range: [40, 60]
+  # Start dates (MM-DD) of each seasonal window; a window ends the day
+  # before the next start. OVERWINTERING wraps the year (1 Nov → 28/29 Feb).
+  seasonal_windows:
+    OVERWINTERING: "11-01"
+    ADULT_VEGETATIVE: "03-01"
+    FLOWERING_FRUITING: "06-01"
+  photoperiod_start: null      # null = centred on solar noon; or "HH:MM"
+  ramp_minutes: 20
+  temp_derating_start_c: 30    # proportional throttle above this
+  temp_emergency_c: 34         # full off above this
+  temp_resume_c: 29            # hysteresis: emergency clears only below this
+  driver_max_percent: 100
 plants:
   habanero:
     display_name: Habanero

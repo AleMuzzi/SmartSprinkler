@@ -214,6 +214,16 @@ Dry-day telemetry stays consistent because the plant loop also logs to SQLite du
 - The badge counts notifications that were **neither opened** (report modal shown) **nor read** (seen in the notification centre). `opened_at`/`read_at` are set server-side by the endpoints above.
 - Clients: the web portal shows a bell + modal (`NotificationBell`, `WateringReportModal`); the Flutter app polls every 30 s and shows an in-app dialog when in the foreground, a system notification otherwise (Android only — iOS has no background service).
 
+### Grow light & Google Home
+
+The smart grow-light control follows [`docs/smart_lighting_implementation.md`](../docs/smart_lighting_implementation.md) (Revision 2):
+
+- **Config** — the `lighting:` block in `config.yaml` (see `config.yaml.example`) seeds the defaults; runtime changes are persisted in `service_config` and take effect on the next decision. The portal's Settings → *Illuminazione* section owns `useLocation`, `profile_mode`/`profile`, photoperiod, ramp and thermal thresholds.
+- **Decision** — `GET /api/lighting/status` recomputes the effective profile (seasonal rotation or pinned), the photoperiod window (solar-noon centred, midnight wrap), the thermal derating state and any override. Every change is written to the `light_history` table and pushed to the ESP with `POST /light` (`syncPending` flags a failed push, retried on the next cycle).
+- **Outdoor** — `useLocation: outdoor` sets `autoSuppressed: true`: only the scheduled ignition stops. `POST /api/lighting/override` (panel) and Google Home keep working, and switching back to `indoor` resyncs the ESP.
+- **Google Home** — `/api/google-home/{sync,query,execute}` implements the Smart Home fulfillment for the dimmable device **"Sole"**; `POST /api/google-home/authorize` + `/token` provide the single-user OAuth2 account linking (in-memory codes/tokens, 120 s code TTL, 1 h access tokens). Credentials come from `GOOGLE_HOME_CLIENT_ID`/`GOOGLE_HOME_CLIENT_SECRET` (preferred) or `google_home.*` in `config.yaml`. The fulfillment URL must be HTTPS — a `cloudflared` tunnel is documented in the root README.
+- **Tests** — `tests/test_lighting.py` (profiles, rotation edges, outdoor constraint, REST contract, ESP sync, thermal notifications) and `tests/test_google_home.py` (SYNC/QUERY/EXECUTE envelopes, error mapping, OAuth grants).
+
 ### Sensor routing & error handling
 
 - Each plant is mapped to a soil sensor via `sensor_index` in `config.yaml`; the per-plant soil reading feeds the BN evidence.
@@ -306,12 +316,12 @@ docker compose up web-frontend
 
 | Tab | Description |
 |---|---|
-| **Dashboard** | Real-time ESP telemetry (temp, humidity, soil moisture, pump status), cistern level widget, weather context from Open-Meteo, per-plant Bayesian need probabilities |
+| **Dashboard** | Real-time ESP telemetry (temp, humidity, soil moisture, pump status), grow-light panel (profile, relay/intensity gauges, mode selector + manual dimmer), cistern level widget, weather context from Open-Meteo, per-plant Bayesian need probabilities |
 | **Control** | Plant selector, Direct ESP / Via Bayesian routing toggle, Start/Stop buttons, dispense amount (ml) presets |
 | **Simulation** | Interactive simulation of the inference cycle over configurable weather/soil scenarios |
 | **Camera** | ESP32-CAM live video stream |
 | **Logs** | Audit log with error-count banner, "view errors" filter, and expandable detail rows (tracebacks) |
-| **Settings** | ESP32 URL, Bayesian Server URL, polling interval — persisted to browser `localStorage` |
+| **Settings** | ESP32 URL, Bayesian Server URL, polling interval, illumination (position indoor/outdoor, growth profile, photoperiod, thermal thresholds) — persisted to browser `localStorage`, illumination pushed to `POST /api/lighting/config` |
 
 ### CORS
 

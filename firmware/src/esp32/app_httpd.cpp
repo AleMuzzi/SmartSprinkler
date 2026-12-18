@@ -512,7 +512,7 @@ static esp_err_t stop_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, "OK", 2);
 }
-// LED handlers removed — GPIO 4 repurposed as ADS1115 SCL
+// LED handlers removed (camera LED unused on this build)
 
 //////////////////////////////new/////////////////////////////////
 static esp_err_t leftup_handler(httpd_req_t *req)           // 左上

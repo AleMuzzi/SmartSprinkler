@@ -71,6 +71,24 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_notifications_created_at
             ON notifications(created_at)
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS light_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                profile TEXT,
+                current_percent REAL,
+                target_percent REAL,
+                relay INTEGER,
+                state TEXT,
+                temperature_c REAL,
+                reason TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_light_history_timestamp
+            ON light_history(timestamp)
+        """)
         conn.commit()
 
 
@@ -155,6 +173,58 @@ def get_plant_telemetry(start_date: str | None = None,
         "SELECT id, timestamp, plant_type, soil_moisture_pct, "
         "air_temperature_c, air_humidity_pct "
         "FROM plant_telemetry WHERE 1=1"
+    )
+    params: list = []
+    if start_date:
+        query += " AND substr(timestamp, 1, 10) >= ?"
+        params.append(start_date)
+    if end_date:
+        query += " AND substr(timestamp, 1, 10) <= ?"
+        params.append(end_date)
+    query += " ORDER BY timestamp ASC LIMIT ?"
+    params.append(limit)
+    with get_connection() as conn:
+        return conn.execute(query, params).fetchall()
+
+
+def insert_light_record(mode: str, profile: str | None,
+                        current_percent: float | None,
+                        target_percent: float | None,
+                        relay: bool, state: str,
+                        temperature_c: float | None,
+                        reason: str) -> None:
+    """Store one grow-light decision snapshot for the portal charts.
+
+    Written on meaningful transitions only (state/target/profile change,
+    rotation, override applied/expired, thermal protection) so the series
+    stays readable instead of flooding one row per polling tick.
+    ``reason`` is the human-readable decision shown next to the point.
+    """
+    with get_connection() as conn:
+        conn.execute(
+            """INSERT INTO light_history
+               (timestamp, mode, profile, current_percent, target_percent,
+                relay, state, temperature_c, reason)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (now_local().isoformat(), mode, profile, current_percent,
+             target_percent, 1 if relay else 0, state, temperature_c, reason),
+        )
+        conn.commit()
+
+
+def get_light_history(start_date: str | None = None,
+                      end_date: str | None = None,
+                      limit: int = 2000) -> list[sqlite3.Row]:
+    """Grow-light history (ascending time) scoped to a date range.
+
+    Same date convention as ``get_plant_telemetry``: ``YYYY-MM-DD`` prefix
+    comparison on the local ISO timestamp, so DST can never shift a row
+    into the wrong day.
+    """
+    query = (
+        "SELECT id, timestamp, mode, profile, current_percent, "
+        "target_percent, relay, state, temperature_c, reason "
+        "FROM light_history WHERE 1=1"
     )
     params: list = []
     if start_date:

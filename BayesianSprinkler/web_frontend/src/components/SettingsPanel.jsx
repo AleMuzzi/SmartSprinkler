@@ -1,8 +1,31 @@
 import React, { useState, useEffect } from 'react'
 import { loadSettings, saveSettings } from '../services/settings.js'
-import { fetchServiceConfig, setServicePaused, setWateringMode as persistWateringMode, parseWateringPlan, PLANTS } from '../services/api.js'
+import {
+  fetchServiceConfig,
+  setServicePaused,
+  setWateringMode as persistWateringMode,
+  parseWateringPlan,
+  fetchLightingStatus,
+  setLightingConfig,
+  PLANTS,
+} from '../services/api.js'
+import { PROFILE_META, PROFILE_NAMES, validateLightingForm } from '../services/lighting.js'
 import { requestNotificationPermission } from '../services/browserNotifications.js'
 import { LOCATION_OPTIONS, WATERING_OPTIONS, THEME_OPTIONS } from './setupOptions.js'
+
+// Server-owned illumination block (POST /api/lighting/config, spec §4.4).
+// Empty photoperiod_start means "solar noon" (the backend default).
+const LIGHT_DEFAULTS = {
+  profile_mode: 'auto',
+  profile: 'ADULT_VEGETATIVE',
+  photoperiod_start: '',
+  photoperiod_hours: 15,
+  ramp_minutes: 20,
+  temp_derating_start_c: 30,
+  temp_emergency_c: 34,
+  temp_resume_c: 29,
+  driver_max_percent: 100,
+}
 
 export function SettingsPanel({ onSave }) {
   const [espUrl, setEspUrl] = useState('')
@@ -22,6 +45,12 @@ export function SettingsPanel({ onSave }) {
   // Per-plant plan used by the "custom" mode: {plantId: 'automatic'|'notification'}.
   const [serverPlan, setServerPlan] = useState({})
   const [wateringPlan, setWateringPlan] = useState({})
+  // Illumination block: fetched from the server (source of truth) and
+  // pushed back on save; ``lightBaseline`` powers the change detection.
+  const [light, setLight] = useState(LIGHT_DEFAULTS)
+  const [lightBaseline, setLightBaseline] = useState(LIGHT_DEFAULTS)
+  const [lightBaselineLocation, setLightBaselineLocation] = useState('indoor')
+  const [lightError, setLightError] = useState(null)
 
   useEffect(() => {
     const s = loadSettings()
@@ -52,6 +81,32 @@ export function SettingsPanel({ onSave }) {
   const planChanged =
     wateringMode === 'custom' &&
     JSON.stringify(wateringPlan) !== JSON.stringify(serverPlan)
+
+  const lightChanged = JSON.stringify(light) !== JSON.stringify(lightBaseline)
+  const locationChanged = useLocation !== lightBaselineLocation
+
+  // Prefill the illumination block from the server; on failure the defaults
+  // stay in place and the error is shown next to the section (non-blocking:
+  // the rest of the panel must remain usable offline).
+  useEffect(() => {
+    fetchLightingStatus()
+      .then((st) => {
+        const cfg = st?.config || {}
+        const next = { ...LIGHT_DEFAULTS }
+        for (const key of Object.keys(LIGHT_DEFAULTS)) {
+          if (cfg[key] !== undefined && cfg[key] !== null) next[key] = cfg[key]
+        }
+        setLight(next)
+        setLightBaseline(next)
+        // The server owns the position too (spec §4.2): it survives a
+        // browser that never opened the setup modal.
+        if (cfg.useLocation === 'indoor' || cfg.useLocation === 'outdoor') {
+          setUseLocation(cfg.useLocation)
+          setLightBaselineLocation(cfg.useLocation)
+        }
+      })
+      .catch((e) => setLightError(`Illuminazione non raggiungibile: ${e.message}`))
+  }, [])
 
   const setPlantAction = (plantId, action) => {
     setWateringPlan((prev) => ({ ...prev, [plantId]: action }))
@@ -89,6 +144,29 @@ export function SettingsPanel({ onSave }) {
       }
     }
 
+    // Illuminazione (spec §4.4/§4.5): validated server-side payload, only
+    // when something in the block actually changed. A server failure is
+    // reported inline without blocking the local settings above.
+    if (lightChanged || locationChanged) {
+      setLightError(null)
+      const lighting = validateLightingForm({ ...light, useLocation })
+      if (!lighting.valid) {
+        setLightError(
+          Object.values(lighting.errors)[0] || 'Configurazione illuminazione non valida',
+        )
+      } else {
+        try {
+          await setLightingConfig(lighting.payload)
+          setLightBaseline(light)
+          setLightBaselineLocation(useLocation)
+        } catch (e) {
+          setLightError(
+            `Impostazioni salvate, ma l'illuminazione non è stata salvata sul server: ${e.message}`,
+          )
+        }
+      }
+    }
+
     setSaved(true)
     setTimeout(() => setSaved(false), 2000)
     onSave?.()
@@ -96,7 +174,7 @@ export function SettingsPanel({ onSave }) {
 
   const hasChanges = () => {
     const s = loadSettings()
-    return s.espUrl !== espUrl || s.bayesianUrl !== bayesianUrl || s.pollingInterval !== pollingInterval || s.useLocation !== useLocation || s.wateringMode !== wateringMode || s.theme !== theme || planChanged
+    return s.espUrl !== espUrl || s.bayesianUrl !== bayesianUrl || s.pollingInterval !== pollingInterval || s.useLocation !== useLocation || s.wateringMode !== wateringMode || s.theme !== theme || planChanged || lightChanged || locationChanged
   }
 
   return (
@@ -142,21 +220,177 @@ export function SettingsPanel({ onSave }) {
           <p className="text-xs text-gray-400 mt-1">Default: 2000ms (matches mobile app)</p>
         </div>
 
-        <div>
-          <label className="block text-xs text-gray-500 uppercase tracking-wide mb-1">Ambiente</label>
-          <div className="flex gap-2">
-            {LOCATION_OPTIONS.map((opt) => (
+        {/* ── Illuminazione (spec §4.4 / §5.2) ── */}
+        <div className="border-t border-gray-100 pt-4 space-y-3">
+          <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">
+            💡 Illuminazione
+          </p>
+
+          <div>
+            <label className="block text-xs text-gray-500 uppercase tracking-wide mb-1">Ambiente</label>
+            <div className="flex gap-2">
+              {LOCATION_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  onClick={() => { setUseLocation(opt.value); setSaved(false) }}
+                  className={`flex-1 py-2 rounded-lg text-sm font-medium ${
+                    useLocation === opt.value ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600'
+                  }`}
+                >
+                  {opt.icon} {opt.label}
+                </button>
+              ))}
+            </div>
+            <p className="text-xs text-amber-600 mt-1">
+              All&apos;aperto l&apos;accensione automatica resta sospesa (c&apos;è già il sole);
+              comandi manuali e Google Home restano attivi.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs text-gray-500 uppercase tracking-wide mb-1">Profilo di crescita</label>
+            <div className="flex gap-2">
               <button
-                key={opt.value}
-                onClick={() => { setUseLocation(opt.value); setSaved(false) }}
+                onClick={() => { setLight((p) => ({ ...p, profile_mode: 'auto' })); setSaved(false) }}
                 className={`flex-1 py-2 rounded-lg text-sm font-medium ${
-                  useLocation === opt.value ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600'
+                  light.profile_mode === 'auto' ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600'
                 }`}
               >
-                {opt.icon} {opt.label}
+                ☀️ Auto (rotazione stagionale)
               </button>
-            ))}
+              <button
+                onClick={() => { setLight((p) => ({ ...p, profile_mode: 'manual' })); setSaved(false) }}
+                className={`flex-1 py-2 rounded-lg text-sm font-medium ${
+                  light.profile_mode === 'manual' ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600'
+                }`}
+              >
+                🖐️ Manuale
+              </button>
+            </div>
+            <p className="text-xs text-gray-400 mt-1">
+              {light.profile_mode === 'auto'
+                ? 'Il profilo segue la data: svernamento (nov–feb), crescita (mar–mag), fioritura (giu–ott)'
+                : 'Profilo fisso, la rotazione stagionale resta sospesa'}
+            </p>
+
+            {light.profile_mode === 'manual' && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-2">
+                {PROFILE_NAMES.map((name) => {
+                  const meta = PROFILE_META[name]
+                  const selected = light.profile === name
+                  return (
+                    <button
+                      key={name}
+                      onClick={() => { setLight((p) => ({ ...p, profile: name })); setSaved(false) }}
+                      className={`p-2.5 rounded-lg border-2 text-left transition-all ${
+                        selected
+                          ? 'border-blue-500 bg-blue-50'
+                          : 'border-gray-200 bg-white hover:border-gray-300'
+                      }`}
+                    >
+                      <span className="block text-sm font-medium text-gray-700">{meta.label}</span>
+                      <span className="block text-xs text-gray-400 mt-0.5">
+                        {meta.intensity} · {meta.photoperiod}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
           </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-gray-500 uppercase tracking-wide mb-1">Inizio fotoperiodo</label>
+              <input
+                type="time"
+                value={light.photoperiod_start}
+                onChange={(e) => { setLight((p) => ({ ...p, photoperiod_start: e.target.value })); setSaved(false) }}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400"
+              />
+              <p className="text-xs text-gray-400 mt-1">Vuoto = mezzogiorno solare</p>
+            </div>
+            <div>
+              <label className="block text-xs text-gray-500 uppercase tracking-wide mb-1">Durata (ore)</label>
+              <input
+                type="number"
+                min={1}
+                max={24}
+                step={0.5}
+                value={light.photoperiod_hours}
+                onChange={(e) => { setLight((p) => ({ ...p, photoperiod_hours: e.target.value })); setSaved(false) }}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-500 uppercase tracking-wide mb-1">Velocità rampa up/down (min)</label>
+              <input
+                type="number"
+                min={1}
+                max={240}
+                value={light.ramp_minutes}
+                onChange={(e) => { setLight((p) => ({ ...p, ramp_minutes: e.target.value })); setSaved(false) }}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400"
+              />
+              <p className="text-xs text-gray-400 mt-1">Minuti per salire da 0 % al target (e riscendere)</p>
+            </div>
+            <div>
+              <label className="block text-xs text-gray-500 uppercase tracking-wide mb-1">Max driver (%)</label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={light.driver_max_percent}
+                onChange={(e) => { setLight((p) => ({ ...p, driver_max_percent: e.target.value })); setSaved(false) }}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-500 uppercase tracking-wide mb-1">Derating (°C)</label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step={0.5}
+                value={light.temp_derating_start_c}
+                onChange={(e) => { setLight((p) => ({ ...p, temp_derating_start_c: e.target.value })); setSaved(false) }}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-500 uppercase tracking-wide mb-1">Emergenza (°C)</label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step={0.5}
+                value={light.temp_emergency_c}
+                onChange={(e) => { setLight((p) => ({ ...p, temp_emergency_c: e.target.value })); setSaved(false) }}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400"
+              />
+            </div>
+            <div className="col-span-2 sm:col-span-1">
+              <label className="block text-xs text-gray-500 uppercase tracking-wide mb-1">Ripresa (°C)</label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step={0.5}
+                value={light.temp_resume_c}
+                onChange={(e) => { setLight((p) => ({ ...p, temp_resume_c: e.target.value })); setSaved(false) }}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400"
+              />
+            </div>
+          </div>
+
+          <p className="text-xs text-gray-400">
+            Soglie in ordine: ripresa &lt; derating &lt; emergenza — sopra il derating l&apos;intensità
+            cala fino all&apos;emergenza (spegnimento), con isteresi di ripresa.
+          </p>
+
+          {lightError && (
+            <p className="text-xs text-red-500">{lightError}</p>
+          )}
         </div>
 
         <div>

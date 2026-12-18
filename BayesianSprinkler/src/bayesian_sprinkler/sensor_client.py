@@ -13,8 +13,8 @@ class ESP32Client:
         self.base_url = base_url.rstrip("/")
         self.thresholds = thresholds
 
-    def get_status(self) -> dict:
-        resp = requests.get(f"{self.base_url}/status", timeout=10)
+    def get_status(self, timeout: float = 10) -> dict:
+        resp = requests.get(f"{self.base_url}/status", timeout=timeout)
         resp.raise_for_status()
         try:
             resp_json = resp.json()
@@ -63,6 +63,23 @@ class ESP32Client:
 
     def stop_watering(self, target: str) -> dict:
         return self.send_command("STOP", target)
+
+    def post_light(self, payload: dict) -> dict:
+        """Push the resolved grow-light configuration to the ESP.
+
+        ``POST /light`` is the dedicated lighting route (the irrigation
+        ``POST /command`` stays untouched). Short timeout on purpose: the
+        Google Home EXECUTE path has a ~10 s budget and a failed push is
+        retried on the next lighting cycle, so a fast failure is better
+        than a long hang. Raises on non-2xx so callers can flag the retry.
+        """
+        logger.info("Sending light config: %s", payload)
+        resp = requests.post(f"{self.base_url}/light", json=payload, timeout=5)
+        resp.raise_for_status()
+        try:
+            return resp.json()
+        except ValueError:
+            return {}
 
     def get_firmware_version(self) -> str | None:
         """Read the firmware version reported by the ESP ``/health`` endpoint.
