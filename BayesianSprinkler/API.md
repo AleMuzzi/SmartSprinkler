@@ -446,7 +446,7 @@ All three take the standard Google envelope:
 
 Notes: `useLocation: outdoor` never blocks Google (§6.4). Envelope errors (missing `requestId`, wrong intent, empty `commands`) → `400`. If an `Authorization: Bearer <token>` header is present it must be a valid, unexpired access token (`401` otherwise); Google's fulfillment does not send it, so an absent header is accepted.
 
-**OAuth account linking (§6.3)** — single user, in-memory tokens, no DB:
+**OAuth account linking (§6.3)** — single user, no user table: codes/access tokens in memory (120 s / 1 h), refresh token persisted in `service_config` so a redeploy keeps Google's grant valid:
 
 1. **Configure credentials** — set the `GOOGLE_HOME_CLIENT_ID` / `GOOGLE_HOME_CLIENT_SECRET` env vars (or `google_home.client_id/client_secret` in `config.yaml`). Without them every endpoint answers `400`.
 2. **Authorize** — the Actions Console "Account linking" section points at:

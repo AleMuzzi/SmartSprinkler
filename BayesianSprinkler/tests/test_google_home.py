@@ -535,6 +535,40 @@ class TestOAuth:
         assert body["access_token"] != first["access_token"]
         assert body["refresh_token"] == first["refresh_token"]
 
+    def test_refresh_token_survives_a_redeploy(self, client):
+        """The refresh token is persisted in service_config: rebuilding the
+        app (redeploy) must keep Google's grant working, otherwise every
+        deploy orphans it (401 on intents + invalid_grant -> offline)."""
+        first = client.post(
+            "/api/google-home/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": self._authorize(client).headers["location"].split("code=")[1].split("&")[0],
+                "client_id": CLIENT_ID,
+                "client_secret": CLIENT_SECRET,
+            },
+        ).json()
+
+        # Simulate a redeploy: create_app reloads state from the DB, where
+        # the refresh token now lives (same pattern as the client fixture).
+        with patch("bayesian_sprinkler.api.BackgroundScheduler"):
+            with patch("bayesian_sprinkler.api.insert_record"):
+                with patch("bayesian_sprinkler.api.insert_plant_telemetry"):
+                    api.create_app(TEST_CONFIG)
+        assert api.state._google_refresh == first["refresh_token"]
+
+        refreshed = client.post(
+            "/api/google-home/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": first["refresh_token"],
+                "client_id": CLIENT_ID,
+                "client_secret": CLIENT_SECRET,
+            },
+        )
+        assert refreshed.status_code == 200, refreshed.text
+        assert refreshed.json()["refresh_token"] == first["refresh_token"]
+
     def test_bad_client_credentials_are_rejected(self, client):
         resp = self._authorize(client)
         code = resp.headers["location"].split("code=")[1].split("&")[0]

@@ -115,9 +115,11 @@ class AppState:
         self._light_last_profile: str | None = None
         # Previous thermal state, to notify only on transitions.
         self._light_last_thermal: str | None = None
-        # Google Home account linking (spec §6.3): in-memory, single user,
-        # no DB. Codes are single-use and short-lived; the refresh token is
-        # issued once and re-issued by the refresh grant thereafter.
+        # Google Home account linking (spec §6.3): single user, no user
+        # table. Codes and access tokens stay in-memory (single-use,
+        # 120 s / 1 h); the refresh token is persisted in service_config
+        # so a redeploy doesn't orphan Google's grant (401 on intents +
+        # invalid_grant on refresh → device offline until re-linking).
         self._google_codes: dict[str, datetime] = {}
         self._google_access: dict[str, datetime] = {}
         self._google_refresh: str | None = None
@@ -910,11 +912,13 @@ def create_app(config: dict) -> FastAPI:
     state._light_sync_pending = False
     state._light_last_profile = None
     state._light_last_thermal = None
-    # Google Home OAuth tokens live in memory only: a fresh app instance
-    # starts from a clean slate (spec §6.3 — no DB, no user table).
+    # Google Home OAuth: codes/access tokens are short-lived and live in
+    # memory only, but the refresh token is reloaded from service_config —
+    # without it every redeploy wiped Google's grant and the integration
+    # went offline (spec §6.3, single user, no user table).
     state._google_codes = {}
     state._google_access = {}
-    state._google_refresh = None
+    state._google_refresh = get_service_config("google_refresh_token")
     configure_timezone(config.get("timezone", "Europe/Rome"))
     state.bn = SmartSprinklerBN(config["plants"])
     state.esp = ESP32Client(
@@ -1864,6 +1868,10 @@ def _register_routes(app: FastAPI):
         )
         if state._google_refresh is None:
             state._google_refresh = secrets.token_urlsafe(32)
+            # Persisted so the grant survives restarts/redeploys; without
+            # it Google's refresh grant fails with invalid_grant after
+            # every deploy and the device goes offline until re-linking.
+            set_service_config("google_refresh_token", state._google_refresh)
         return {
             "access_token": access_token,
             "token_type": "Bearer",
