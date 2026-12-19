@@ -156,6 +156,80 @@ class TestFulfillmentDispatcher:
         assert client.post("/api/google-home", json={}).status_code == 400
         assert client.post("/api/google-home", json=[1, 2]).status_code == 400
 
+    # Google's real envelope (developers.home.google.com action.devices.SYNC
+    # "Request format"): intents live in an ``inputs`` array and SYNC/QUERY
+    # inputs carry no ``payload`` at all.
+    def test_real_google_inputs_envelope_sync(self, client):
+        resp = client.post(
+            "/api/google-home",
+            json={
+                "requestId": "ff36a3cc-ec34-11e6-b1a0-64510650abcf",
+                "inputs": [{"intent": "action.devices.SYNC"}],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["requestId"] == "ff36a3cc-ec34-11e6-b1a0-64510650abcf"
+        devices = resp.json()["payload"]["devices"]
+        assert devices[0]["name"]["name"] == "Sole"
+
+    def test_real_google_inputs_envelope_query(self, client):
+        api.state._light_state_cache = {"on": False, "brightness": 0}
+        resp = client.post(
+            "/api/google-home",
+            json={
+                "requestId": "q-1",
+                "inputs": [{"intent": "action.devices.QUERY"}],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        states = resp.json()["payload"]["commands"][0]["states"]
+        assert states["on"] is False
+
+    def test_real_google_inputs_envelope_execute(self, client, push_mock):
+        resp = client.post(
+            "/api/google-home",
+            json={
+                "requestId": "e-1",
+                "inputs": [
+                    {
+                        "intent": "action.devices.EXECUTE",
+                        "payload": {
+                            "commands": [
+                                {
+                                    "ids": ["sole"],
+                                    "execution": [
+                                        {
+                                            "command": "action.devices.commands.OnOff",
+                                            "params": {"on": True},
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    }
+                ],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["payload"]["commands"][0]["status"] == "SUCCESS"
+        push_mock.assert_called()
+
+    def test_per_intent_endpoints_accept_google_inputs_envelope(self, client):
+        resp = client.post(
+            "/api/google-home/sync",
+            json={
+                "requestId": "s-1",
+                "inputs": [{"intent": "action.devices.SYNC"}],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        # wrong intent inside inputs is still rejected
+        bad = client.post(
+            "/api/google-home/sync",
+            json={"requestId": "s-2", "inputs": [{"intent": "action.devices.QUERY"}]},
+        )
+        assert bad.status_code == 400
+
 
 # ── QUERY (spec §6.2/§6.3) ─────────────────────────────────────────────
 

@@ -1903,6 +1903,29 @@ def _register_routes(app: FastAPI):
             "online": _esp_online(),
         }
 
+    def _google_intent_payload(body: dict) -> tuple[object, dict]:
+        """Extract ``(intent, payload)`` from a Smart Home envelope.
+
+        Google's real requests wrap everything in an ``inputs`` array::
+
+            {"requestId": "…", "inputs": [{"intent": "action.devices.SYNC"}]}
+
+        and SYNC/QUERY inputs carry no ``payload`` at all. The flat
+        legacy form (``{"intent": …, "payload": …}``) is still accepted
+        so direct calls and the existing tests keep working.
+        """
+        inputs = body.get("inputs")
+        source = None
+        if isinstance(inputs, list) and inputs and isinstance(inputs[0], dict):
+            source = inputs[0]
+        if source is None:
+            source = body
+        intent = source.get("intent")
+        payload = source.get("payload")
+        if payload is None:
+            payload = {}
+        return intent, payload
+
     def _google_request(body, expected_intent: str) -> tuple[str, dict]:
         """Validate the common Smart Home envelope (§6.5): requestId +
         intent must match the endpoint. Returns (requestId, payload)."""
@@ -1911,10 +1934,9 @@ def _register_routes(app: FastAPI):
         request_id = body.get("requestId")
         if not isinstance(request_id, str) or not request_id:
             raise HTTPException(400, "Missing requestId")
-        intent = body.get("intent")
+        intent, payload = _google_intent_payload(body)
         if intent != expected_intent:
             raise HTTPException(400, f"Unexpected intent: {intent!r}")
-        payload = body.get("payload")
         if not isinstance(payload, dict):
             raise HTTPException(400, "Missing payload")
         return request_id, payload
@@ -2101,7 +2123,11 @@ def _register_routes(app: FastAPI):
         # the URL configured in the Developer Console must point here and
         # not at /execute (which only accepts EXECUTE).
         body = await request.json()
-        intent = body.get("intent") if isinstance(body, dict) else None
+        intent, _ = (
+            _google_intent_payload(body)
+            if isinstance(body, dict)
+            else (None, {})
+        )
         if intent == "action.devices.SYNC":
             return await google_home_sync(request)
         if intent == "action.devices.QUERY":
