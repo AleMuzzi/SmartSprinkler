@@ -424,9 +424,11 @@ Grow-light history, ascending, scoped to a date range — the source for the "Gr
 
 ---
 
-### `POST /api/google-home/sync` · `POST /api/google-home/query` · `POST /api/google-home/execute`
+### `POST /api/google-home` (dispatcher) · `POST /api/google-home/sync` · `POST /api/google-home/query` · `POST /api/google-home/execute`
 
 Google Smart Home fulfillment (§6). One dimmable device — **"Sole"** (`action.devices.types.LIGHT`, traits `OnOff` + `Brightness`), `agentUserId: smartsprinkler-user`.
+
+> **Cloud fulfillment URL → `POST /api/google-home`.** Google posts *every* intent (SYNC, QUERY, EXECUTE) to a single fulfillment URL; the dispatcher routes by `intent` to the dedicated handler below. The three per-intent endpoints stay available for direct calls and tests.
 
 **Tags:** `Google Home`
 

@@ -116,6 +116,47 @@ class TestSync:
         assert client.post("/api/google-home/sync", json=[1, 2]).status_code == 400
 
 
+# ── Fulfillment dispatcher (single Cloud fulfillment URL) ───────────────
+
+
+class TestFulfillmentDispatcher:
+    """Google posts SYNC/QUERY/EXECUTE to ONE fulfillment URL: the URL
+    configured in the Developer Console must point at /api/google-home,
+    which routes by intent to the dedicated handlers."""
+
+    def test_sync_routes_through_the_dispatcher(self, client):
+        resp = client.post("/api/google-home", json=_intent("action.devices.SYNC"))
+        assert resp.status_code == 200, resp.text
+        devices = resp.json()["payload"]["devices"]
+        assert [d["name"]["name"] for d in devices] == ["Sole"]
+
+    def test_query_routes_through_the_dispatcher(self, client):
+        api.state._light_state_cache = {"on": True, "brightness": 40}
+        resp = client.post("/api/google-home", json=_intent("action.devices.QUERY"))
+        assert resp.status_code == 200, resp.text
+        states = resp.json()["payload"]["commands"][0]["states"]
+        assert states["on"] is True
+        assert states["brightness"] == 40
+
+    def test_execute_routes_through_the_dispatcher(self, client, push_mock):
+        resp = client.post(
+            "/api/google-home",
+            json=_command("action.devices.commands.OnOff", {"on": True}),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["payload"]["commands"][0]["status"] == "SUCCESS"
+        push_mock.assert_called()
+
+    def test_unknown_intent_is_400(self, client):
+        resp = client.post("/api/google-home", json=_intent("action.devices.FOO"))
+        assert resp.status_code == 400
+        assert "Unexpected intent" in resp.json()["detail"]
+
+    def test_malformed_envelope_is_400(self, client):
+        assert client.post("/api/google-home", json={}).status_code == 400
+        assert client.post("/api/google-home", json=[1, 2]).status_code == 400
+
+
 # ── QUERY (spec §6.2/§6.3) ─────────────────────────────────────────────
 
 

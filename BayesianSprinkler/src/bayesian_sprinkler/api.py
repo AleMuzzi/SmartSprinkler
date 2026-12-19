@@ -2083,6 +2083,33 @@ def _register_routes(app: FastAPI):
 
         return {"requestId": request_id, "payload": {"commands": out_commands}}
 
+    @app.post(
+        "/api/google-home",
+        tags=["Google Home"],
+        summary=(
+            "Single Cloud fulfillment URL: Google posts SYNC, QUERY and "
+            "EXECUTE to the same URL, so this dispatcher routes each "
+            "request by intent to the dedicated handler"
+        ),
+        responses={
+            200: {"description": "Intent-specific response"},
+            400: {"description": "Malformed envelope or unknown intent"},
+        },
+    )
+    async def google_home_fulfillment(request: Request):
+        # Google sends every smart-home intent to ONE fulfillment URL, so
+        # the URL configured in the Developer Console must point here and
+        # not at /execute (which only accepts EXECUTE).
+        body = await request.json()
+        intent = body.get("intent") if isinstance(body, dict) else None
+        if intent == "action.devices.SYNC":
+            return await google_home_sync(request)
+        if intent == "action.devices.QUERY":
+            return await google_home_query(request)
+        if intent == "action.devices.EXECUTE":
+            return await google_home_execute(request)
+        raise HTTPException(400, f"Unexpected intent: {intent!r}")
+
     @app.get(
         "/api/health",
         tags=["System"],

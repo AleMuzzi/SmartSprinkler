@@ -268,6 +268,7 @@ Integrazione come **Google Smart Home Action** con fulfillment nel backend FastA
 - **Stato lato server:** cache in `service_config` (key `light_state_cache`, aggiornata dal ciclo luce e dai comandi Google): `on` (relè/target > 0) e `brightness` (percentuale target 0–100), più l'esito dell'ultimo poll ESP per `online`.
 
 ### 6.3 Endpoint fulfillment (FastAPI, prefisso `/api/google-home/`)
+- **`POST /api/google-home` → dispatcher**: Google manda SYNC, QUERY ed EXECUTE a un **unico Cloud fulfillment URL**; questo route legge `intent` e smista al handler dedicato sotto. Il fulfillment URL configurato nel console deve puntare qui (non a `/execute`, che accetta solo EXECUTE e risponderebbe 400 su SYNC/QUERY).
 - `POST /api/google-home/sync` → SYNC: elenco dispositivi con `agentUserId` fisso (utente singolo) e il device "Sole" con i due trait.
 - `POST /api/google-home/query` → QUERY: `{ "sole": { online, on, brightness } }` dallo stato server (ultimo noto); ESP oltre soglia di poll → `online: false`.
 - `POST /api/google-home/execute` → comandi:

@@ -145,7 +145,7 @@ The grow light follows the spec in [`docs/smart_lighting_implementation.md`](doc
    - Authorization URL: `https://<tunnel>/api/google-home/authorize`
    - Token URL: `https://<tunnel>/api/google-home/token`
    - Client ID / secret: the same values from step 2
-5. Fulfillment URL: `https://<tunnel>/api/google-home/execute` (SYNC/QUERY go to the same base path).
+5. Fulfillment URL: `https://<tunnel>/api/google-home` (single URL — the dispatcher routes SYNC/QUERY/EXECUTE by intent).
 6. Test: *"Ok Google, accendi Sole"* → manual override on the ESP; *"dimmera Sole al 50 %"*; *"spegni Sole"*.
 
 Full request/response examples live in [`BayesianSprinkler/API.md`](BayesianSprinkler/API.md).
