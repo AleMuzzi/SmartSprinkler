@@ -2036,9 +2036,22 @@ def _register_routes(app: FastAPI):
         for command in commands:
             if not isinstance(command, dict):
                 raise HTTPException(400, "Invalid command entry")
+            # Request format (docs: action.devices.EXECUTE) targets devices
+            # with "devices": [{"id": …}]; "ids" (the RESPONSE shape) is
+            # accepted too so legacy/direct payloads keep working.
             ids = command.get("ids")
             if not isinstance(ids, list) or not ids:
-                raise HTTPException(400, "command.ids must be a non-empty list")
+                devices = command.get("devices")
+                if isinstance(devices, list) and devices:
+                    ids = [
+                        d.get("id")
+                        for d in devices
+                        if isinstance(d, dict) and d.get("id")
+                    ]
+            if not isinstance(ids, list) or not ids:
+                raise HTTPException(
+                    400, "command device ids must be a non-empty list"
+                )
             execution = command.get("execution")
             if not isinstance(execution, list) or not execution:
                 raise HTTPException(400, "command.execution must be a non-empty list")

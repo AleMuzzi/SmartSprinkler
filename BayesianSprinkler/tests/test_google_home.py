@@ -214,6 +214,94 @@ class TestFulfillmentDispatcher:
         assert resp.json()["payload"]["commands"][0]["status"] == "SUCCESS"
         push_mock.assert_called()
 
+    def test_real_google_execute_targets_devices_not_ids(self, client, push_mock):
+        """Google's EXECUTE *request* targets devices with
+        ``"devices": [{"id": …}]`` (the ``ids`` array is the response
+        shape); the handler must accept the documented request form."""
+        resp = client.post(
+            "/api/google-home",
+            json={
+                "requestId": "e-2",
+                "inputs": [
+                    {
+                        "intent": "action.devices.EXECUTE",
+                        "payload": {
+                            "commands": [
+                                {
+                                    "devices": [{"id": "sole"}],
+                                    "execution": [
+                                        {
+                                            "command": "action.devices.commands.OnOff",
+                                            "params": {"on": True},
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    }
+                ],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["payload"]["commands"][0]["status"] == "SUCCESS"
+        assert body["payload"]["commands"][0]["ids"] == ["sole"]
+        push_mock.assert_called()
+
+    def test_real_google_execute_brightness_via_devices(self, client, push_mock):
+        resp = client.post(
+            "/api/google-home",
+            json={
+                "requestId": "e-3",
+                "inputs": [
+                    {
+                        "intent": "action.devices.EXECUTE",
+                        "payload": {
+                            "commands": [
+                                {
+                                    "devices": [{"id": "sole"}],
+                                    "execution": [
+                                        {
+                                            "command": "action.devices.commands.BrightnessAbsolute",
+                                            "params": {"brightness": 60},
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    }
+                ],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["payload"]["commands"][0]["states"]["brightness"] == 60
+
+    def test_execute_without_any_device_ids_is_400(self, client):
+        resp = client.post(
+            "/api/google-home",
+            json={
+                "requestId": "e-4",
+                "inputs": [
+                    {
+                        "intent": "action.devices.EXECUTE",
+                        "payload": {
+                            "commands": [
+                                {
+                                    "execution": [
+                                        {
+                                            "command": "action.devices.commands.OnOff",
+                                            "params": {"on": True},
+                                        }
+                                    ]
+                                }
+                            ]
+                        },
+                    }
+                ],
+            },
+        )
+        assert resp.status_code == 400
+
     def test_per_intent_endpoints_accept_google_inputs_envelope(self, client):
         resp = client.post(
             "/api/google-home/sync",
