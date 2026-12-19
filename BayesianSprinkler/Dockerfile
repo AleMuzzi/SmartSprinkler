@@ -11,6 +11,13 @@ COPY src/ ./src/
 COPY config.yaml ./
 COPY scripts/ ./scripts/
 
+# Simulation engine for the /api/simulation/* GUI endpoints
+# (simulation_router.py loads it from tests/simulations via sys.path;
+# PROJECT_ROOT there resolves to /app, where config.yaml already is).
+# Only the engine + its YAML scenarios ship — not the test suite/reports.
+COPY tests/simulations/engine.py tests/simulations/__init__.py ./tests/simulations/
+COPY tests/simulations/configs/ ./tests/simulations/configs/
+
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata curl
 
 # Supercronic: zero-dependency cron designed for containers
