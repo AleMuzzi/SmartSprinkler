@@ -18,6 +18,7 @@
 
 #include <Arduino.h>
 #include <unity.h>
+#include <cmath>
 
 #include "arduino_mock.h"
 #include "services/LightController.h"
@@ -55,15 +56,61 @@ void test_percent_to_pwm_bounds() {
     TEST_ASSERT_EQUAL_INT(LightController::VACTROL_MAX_PWM,
                           LightController::percent_to_pwm(-20.0f));
     TEST_ASSERT_EQUAL_INT(0, LightController::percent_to_pwm(200.0f));
-    // Mid-scale runs through the calibration curve
-    // (floor 0.95, gamma 0.5 -> duty 0.9854 -> 4095 * (1 - d) = 60).
-    TEST_ASSERT_EQUAL_INT(60, LightController::percent_to_pwm(50.0f));
-    // Inside the working band the curve is dense: 1 % -> duty 0.955.
-    TEST_ASSERT_EQUAL_INT(184, LightController::percent_to_pwm(1.0f));
+    // Mid-scale runs through the calibration curve; derive the expected
+    // duty from the constants instead of hard-coding PWM counts.
+    // p = 50 % is inside the band: duty = MIN + log(RATIO*0.5)/K.
+    const float k = std::log(LightController::VACTROL_DIM_RATIO)
+                    / (1.0f - LightController::VACTROL_DIM_MIN);
+    const float duty50 = LightController::VACTROL_DIM_MIN
+                         + std::log(LightController::VACTROL_DIM_RATIO * 0.5f) / k;
+    const int span = LightController::VACTROL_MAX_PWM - LightController::VACTROL_MIN_PWM;
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(span * (1.0f - duty50) + 0.5f),
+                          LightController::percent_to_pwm(50.0f));
+    // p = 1 % is below the band, still on the ramp branch:
+    // duty = MIN * p / (100/RATIO).
+    const float p0 = 100.0f / LightController::VACTROL_DIM_RATIO;
+    const float duty1 = LightController::VACTROL_DIM_MIN / p0;
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(span * (1.0f - duty1) + 0.5f),
+                          LightController::percent_to_pwm(1.0f));
+}
+
+void test_percent_to_pwm_light_is_proportional_to_slider() {
+    // The measured plant is exponential over the usable band
+    // (2543 lux @ 90 % duty -> 21449 lux @ 100 %), so the curve must be its
+    // inverse: recover the duty from the PWM count and check that the
+    // expected relative light tracks the slider within 2 %.
+    const float min = LightController::VACTROL_DIM_MIN;
+    const float ratio = LightController::VACTROL_DIM_RATIO;
+    const float k = std::log(ratio) / (1.0f - min);
+    const int span = LightController::VACTROL_MAX_PWM - LightController::VACTROL_MIN_PWM;
+    const float probes[] = {12.0f, 20.0f, 35.0f, 50.0f, 70.0f, 85.0f, 100.0f};
+    for (const float p : probes) {
+        const int pwm = LightController::percent_to_pwm(p);
+        const float duty = 1.0f - static_cast<float>(pwm) / static_cast<float>(span);
+        const float rel_light = std::exp(k * (duty - min)) / ratio;  // 0..1
+        TEST_ASSERT_FLOAT_WITHIN(0.02f, p / 100.0f, rel_light);
+    }
+}
+
+void test_percent_to_pwm_is_continuous_at_the_band_entry() {
+    // The two branches must meet at p0 = 100/RATIO with duty = MIN, so the
+    // slider never produces a jump in the drive signal.
+    const float min = LightController::VACTROL_DIM_MIN;
+    const float ratio = LightController::VACTROL_DIM_RATIO;
+    const float k = std::log(ratio) / (1.0f - min);
+    const float p0 = 100.0f / ratio;
+    const float below = min * (p0 - 0.01f) / p0;
+    const float above = min + std::log(ratio * (p0 + 0.01f) / 100.0f) / k;
+    TEST_ASSERT_FLOAT_WITHIN(0.002f, below, above);
+    // And the exact branch point must resolve to duty = MIN.
+    const int span = LightController::VACTROL_MAX_PWM - LightController::VACTROL_MIN_PWM;
+    const int pwm_p0 = LightController::percent_to_pwm(p0);
+    TEST_ASSERT_FLOAT_WITHIN(0.002f, min,
+                             1.0f - static_cast<float>(pwm_p0) / static_cast<float>(span));
 }
 
 void test_percent_to_pwm_is_monotonic_across_the_whole_slider() {
-    // The lamp only answers inside the band above VACTROL_DIM_FLOOR, so
+    // The lamp only answers inside the band above VACTROL_DIM_MIN, so
     // every slider step must land on its own duty value: two steps mapping
     // to the same PWM would show up as a dead spot in the dimmer.
     int prev = LightController::percent_to_pwm(0.0f);
@@ -290,6 +337,8 @@ void test_thermal_emergency_kills_output_immediately() {
 static int run_all_tests() {
     UNITY_BEGIN();
     RUN_TEST(test_percent_to_pwm_bounds);
+    RUN_TEST(test_percent_to_pwm_light_is_proportional_to_slider);
+    RUN_TEST(test_percent_to_pwm_is_continuous_at_the_band_entry);
     RUN_TEST(test_percent_to_pwm_is_monotonic_across_the_whole_slider);
     RUN_TEST(test_parse_hh_mm_valid_and_invalid);
     RUN_TEST(test_in_photoperiod_with_midnight_wrap);

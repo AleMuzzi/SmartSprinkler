@@ -12,21 +12,26 @@ int LightController::percent_to_pwm(const float percent) {
     if (p < 0.0f) p = 0.0f;
     if (p > 100.0f) p = 100.0f;
     // 0 % is a hard "LED off" (duty 0), not the bottom of the calibrated
-    // band: night/off must stay dark even if the floor is tuned too low.
+    // band: night/off must stay dark even if the calibration is tuned low.
     if (p == 0.0f) {
         return VACTROL_MAX_PWM;
     }
-    // Inverted Vactrol: 100 % -> MIN_PWM (0), 0 % -> MAX_PWM.
+    // Inverted Vactrol: logical duty 1.0 -> lamp 100 %, duty 0 -> lamp 0 %.
     //
-    // The optocoupler does not answer linearly (spec §3.2): the LDR is out
-    // of the dimmer's input window until the drive reaches
-    // VACTROL_DIM_FLOOR, and above that the light rises steeply. Map the
-    // slider onto the band that actually produces light instead:
-    //     duty = floor + (1 - floor) * (p/100)^gamma
-    // (floor = 0, gamma = 1 reproduces the plain linear map).
-    const float norm = p / 100.0f;
-    const float duty = VACTROL_DIM_FLOOR
-                       + (1.0f - VACTROL_DIM_FLOOR) * std::pow(norm, VACTROL_GAMMA);
+    // Measured plant (spec §3.2): the lamp stays at its minimum output for
+    // every duty up to VACTROL_DIM_MIN (90 %) and then grows exponentially
+    // over the last 10 % of duty (8.433x from 90 % to 100 %). Map the
+    // slider with the inverse exponential so the light is proportional to
+    // the slider instead of exploding in the last few percent:
+    //     p <  P0  : duty = MIN * p / P0              (ramp into the band)
+    //     p >= P0  : duty = MIN + log(RATIO * p/100) / K
+    // with P0 = 100/RATIO and K = log(RATIO)/(1-MIN).
+    // Both branches give exactly MIN at p = P0, and p = 100 gives 1.0.
+    const float k = std::log(VACTROL_DIM_RATIO) / (1.0f - VACTROL_DIM_MIN);
+    const float p0 = 100.0f / VACTROL_DIM_RATIO;
+    const float duty = (p < p0)
+                           ? VACTROL_DIM_MIN * p / p0
+                           : VACTROL_DIM_MIN + std::log(VACTROL_DIM_RATIO * p / 100.0f) / k;
     const float span = static_cast<float>(VACTROL_MAX_PWM - VACTROL_MIN_PWM);
     const float raw = static_cast<float>(VACTROL_MAX_PWM) - duty * span;
     return static_cast<int>(raw + 0.5f);

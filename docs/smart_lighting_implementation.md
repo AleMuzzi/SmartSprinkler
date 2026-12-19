@@ -80,7 +80,7 @@ SmartSprinkler/
 - **Vactrol (logica invertita):**
   - MCU: pin PWM → resistenza 220–330 Ω → anodo LED Vactrol; catodo a GND.
   - Driver: LDR saldata al posto dei due fili del potenziometro.
-  - `PWM = 0` (duty 0) → LED spento, LDR al buio (~4 MΩ, fuori finestra) → **lampada 100 %**; `PWM = VACTROL_MAX_PWM` (duty pieno) → LDR illuminata → **lampada 0 %**. Attenzione: la LDR esce dalla finestra di ingresso del dimmer solo sopra `VACTROL_DIM_FLOOR` — vedere §3.2.
+  - `PWM = 0` (duty 0) → LED spento, LDR al buio (~4 MΩ, fuori finestra) → **lampada 100 %**; `PWM = VACTROL_MAX_PWM` (duty pieno) → LDR illuminata → **lampada 0 %**. Attenzione: la pianta risponde solo nella banda alta del drive — vedere §3.2.
 - **Pin ESP32-CAM (verificati in Fase 1, fonte: `firmware/README.md`):** occupati — camera (0, 5, 18, 19, 21, 22, 23, 25, 26, 27, 32, 34, 35, 36, 39), **GPIO 12** relè pompa, **GPIO 13** servo, **GPIO 14/15** UART Nano, **GPIO 16** PSRAM (evitare). **Assegnati alla luce: `PIN_LIGHT_RELAY = GPIO 2` e `PIN_LIGHT_VACTROL_PWM = GPIO 3`** (PWM via LEDC; GPIO 3 = UART0 RX → l'adattatore USB-TTL va scollegato mentre il dimmer gira; i log seriali su TX0/GPIO 1 restano attivi). **GPIO 4 = flash LED della camera**: hard-wired, forzato `OUTPUT`/`LOW` in `setup()` per tenerlo spento senza saldare. Fallback, se servissero SD card o flash: GPIO 1/3 (serial, sacrificando il debug seriale) — con il Vactrol già su 3, il fallback residuo è GPIO 1.
 - **Fail-safe:**
   - Al boot/reset: relè **OFF**, PWM a valore sicuro, finché rete e comandi non sono inizializzati — vale anche per il flag `autoEnabled` della luce (§4.2): **finché il backend non ha inviato `POST /light` con `autoEnabled: true`, nessuna accensione programmata** (default di sicurezza = automatica disattivata; i comandi manuali restano accettabili).
@@ -108,22 +108,33 @@ Prima di scrivere codice, leggere:
 Modulo disaccoppiato `firmware/src/services/LightController.h` / `.cpp` (sede già inclusa da `build_src_filter`).
 
 ### 3.1 Config
-- `PIN_LIGHT_RELAY`, `PIN_LIGHT_VACTROL_PWM` (LEDC channel 2, 5 kHz, **12 bit**), `RELAY_ACTIVE_LOW`, `VACTROL_MIN_PWM`/`VACTROL_MAX_PWM` (default 0/4095), `VACTROL_DIM_FLOOR` (default 0.95) / `VACTROL_GAMMA` (default 0.5) — curva di calibrazione §3.2 —, `RELAY_MIN_SWITCH_INTERVAL_MS` (default 1000), `RAMP_STEP_MS`/durata rampa.
+- `PIN_LIGHT_RELAY`, `PIN_LIGHT_VACTROL_PWM` (LEDC channel 2, 5 kHz, **12 bit**), `RELAY_ACTIVE_LOW`, `VACTROL_MIN_PWM`/`VACTROL_MAX_PWM` (default 0/4095), `VACTROL_DIM_MIN` (default 0.90) / `VACTROL_DIM_RATIO` (default 8.433) — curva di calibrazione §3.2 —, `RELAY_MIN_SWITCH_INTERVAL_MS` (default 1000), `RAMP_STEP_MS`/durata rampa.
 
 ### 3.2 Percentuale → PWM invertito
 - API ad alto livello `setTargetPercent(float [0,100])`.
 - **Drive invertito a 12 bit:** `duty ∈ [0, 4095]`, `duty 0` → lampada spenta, `duty 4095` → lampada al massimo; il PWM riportato è `pwm = 4095 - duty` (0 = massima luce). `percent == 0` è un caso speciale: ritorna sempre `VACTROL_MAX_PWM` (duty 0), così notte/off resta buio anche con la calibrazione tarata male.
-- **Curva di calibrazione (LUT implicita, sostituisce la mappa lineare):** l'optoisolatore non risponde linearmente — la LDR resta fuori dalla finestra di ingresso del dimmer (0–447 kΩ) fino a quando il drive non raggiunge `VACTROL_DIM_FLOOR`, e da lì la luce cresce in modo ripido. La mappa è quindi:
+- **Pianta misurata (dato reale, non modello):** con la build lineare (`duty = percentuale`), l'app di misura dà
+
+  | duty | 0 % | 10 % | 25 % | 50 % | 75 % | 90 % | 95 % | 100 % |
+  |---|---|---|---|---|---|---|---|---|
+  | lux | 63 (ambiente) | 2290 | 2290 | 2290 | 2290 | 2543 | 2844 | 21449 |
+
+  La lampada resta **al minimo per tutto il duty ≤ 90 %** e poi cresce **esponenzialmente** nell'ultimo 10 % di duty: `L(d) = 2543 · e^(K·(d − 0.90))` con `K = ln(21449/2543)/0.10 = 21.32` (per unit duty), rapporto `L(100 %)/L(90 %) = 8.433`.
+- **Curva di calibrazione (inversa dell'esponenziale — la luce diventa proporzionale allo slider):**
   ```
-  duty = VACTROL_DIM_FLOOR + (1 - VACTROL_DIM_FLOOR) * (percent/100)^VACTROL_GAMMA
+  P0   = 100 / VACTROL_DIM_RATIO                       // 11.86 % dello slider
+  K    = log(VACTROL_DIM_RATIO) / (1 - VACTROL_DIM_MIN) // 21.32
+  duty = 0                                        se percent == 0
+       = VACTROL_DIM_MIN * percent / P0            se 0 < percent < P0   (rampa nella banda)
+       = VACTROL_DIM_MIN + log(VACTROL_DIM_RATIO * percent/100) / K   se percent >= P0
   pwm  = VACTROL_MAX_PWM - duty * (VACTROL_MAX_PWM - VACTROL_MIN_PWM)
   ```
-  con `VACTROL_DIM_FLOOR` (default 0.95) e `VACTROL_GAMMA` (default 0.5, `< 1` solleva la parte bassa/messa dello slider). `floor = 0` e `gamma = 1` riproducono la vecchia mappa lineare.
-- **Protocollo di calibrazione (4 osservazioni, servono solo slider + occhio):**
-  1. metti `VACTROL_DIM_FLOOR = 0` e `VACTROL_GAMMA = 1` (lineare) e salva la build;
-  2. alza lo slider a passi dell'1 % e annota la prima percentuale in cui la lampada si accende visibilmente → è il nuovo `VACTROL_DIM_FLOOR`;
-  3. con `gamma = 1` controlla il 50 %: se la lampada è molto più scura della metà, abbassa `VACTROL_GAMMA` (0.7 → 0.4 → 0.25) finché 50 % ≈ mezza luce; se è troppo accesa, avvicina `gamma` a 1;
-  4. verifica 0 % = buio e 100 % = massimo, poi rimuovi eventuali passi morti ricontrollando 10 %, 25 %, 75 %, 90 %.
+  con `VACTROL_DIM_MIN` (default 0.90, fondo della banda utile) e `VACTROL_DIM_RATIO` (default 8.433, `L(100 %)/L(90 %)` misurata). I due rami valgono esattamente `VACTROL_DIM_MIN` in `P0` (funzione continua) e `percent = 100` dà `duty = 1`. Poiché la pianta è esponenziale, la mappa logaritmica rende `lux ∝ percent` invece di far esplodere tutto negli ultimi punti dello slider. I due rami sotto `P0` cadono comunque nel minimo della lampada: non si può ottenere luce sotto ~12 % con questo hardware.
+- **Protocollo di calibrazione (rifare dopo ogni cambio della rete di pilotaggio):**
+  1. build con la curva attuale, slider a passi dell'1 % su 88 → 100 %, **5 s di attesa a ogni punto** (LDR del dimmer lenta) e telefono sempre nella stessa posizione;
+  2. annota `lux(90 %)` e `lux(100 %)` → `VACTROL_DIM_RATIO = lux(100)/lux(90)`;
+  3. verifica che sotto il 90 % di duty la luce resti al minimo: se la salita comincia prima (es. 85 %), abbassa `VACTROL_DIM_MIN` di conseguenza;
+  4. ricontrolla 0 % = buio e 100 % = massimo, e che 50 % ≈ metà luce (il test `light_is_proportional_to_slider` copre la formula, l'occhio copre la pianta).
 
 ### 3.3 Macchina a stati non bloccante (`update()` nel `loop()`, mai `delay()`)
 - `LIGHT_OFF` (relè aperto, PWM = minimo luminoso), `RAMP_UP` (chiusura relè → settle ~500 ms → rampa verso target), `ACTIVE` (segue target con transizione dolce), `RAMP_DOWN` (rampa a 0 % → apertura relè), `THERMAL_THROTTLE` / `EMERGENCY_OFF`.
@@ -141,6 +152,7 @@ Modulo disaccoppiato `firmware/src/services/LightController.h` / `.cpp` (sede gi
 ### 3.5 Test firmware (obbligatori)
 Nuovo `firmware/test/test_light_controller.cpp` su `arduino_mock.h` (stile `test_command_model.cpp`):
 - conversione `0 % → MAX_PWM`, `100 % → MIN_PWM`, clamping fuori range;
+- proporzionalità della curva: per `percent ≥ P0` la luce attesa `e^(K·(duty − MIN))/RATIO` insegue `percent/100` entro 2 %, continuità dei due rami in `P0`, monotonia su tutto lo slider;
 - sequenza `LIGHT_OFF → RAMP_UP → ACTIVE → RAMP_DOWN → LIGHT_OFF` (mock di `millis()`);
 - **`autoEnabled: false` (outdoor) → nessuna accensione/modulazione programmata**: fotoperiodo attivo + orologio sync → relè resta OFF; comando **manuale** con `targetPercent` → eseguito normalmente;
 - cooldown relè rispettato (nessuna commutazione più ravvicinata di `RELAY_MIN_SWITCH_INTERVAL_MS`);
@@ -337,7 +349,7 @@ cd ../../smartsprinkler_app && flutter analyze && flutter test # baseline 14 iss
 - **Rilevamento della fase fenologica (CV) o automazione del profilo:** il profilo è manuale (frontend/config) o derivato dalla rotazione stagionale delle date; rilevare davvero lo stato della pianta via ESP32-CAM è una feature separata.
 - **Auto-detection della posizione** (sensore di luce ambientale / lux): `useLocation` resta scelta esplicita dell'utente (Setup/Settings, §4.2); l'auto-detection è futura estensione.
 - **Adattamento meteo del fotoperiodo** (copertura nuvolosa, radiazione effettiva): non previsto — la rotazione usa solo data/ora locale; si potrà aggiungere in futuro come correzione sopra il profilo.
-- **Linearizzazione LDR (curva gamma/LUT):** solo punto di estensione documentato.
+- **Linearizzazione LDR (curva gamma/LUT):** solo punto di estensione documentato — oggi la linearizzazione è la curva logaritmica §3.2 (`VACTROL_DIM_MIN`/`VACTROL_DIM_RATIO`).
 - **iOS background:** invariato (notifiche a app chiusa solo Android).
 - **Setup esterno Google** (progetto Cloud/Actions, client OAuth, tunnel HTTPS): prerequisiti descritti in §6.1 ma **creati e gestiti dall'utente**; il codice del repo non li include.
 - **Report State (HomeGraph)** e supporto a più utenti/dispositivi: futuro (§6.5).

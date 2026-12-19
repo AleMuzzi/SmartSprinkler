@@ -70,16 +70,24 @@ public:
     // duty band, so 8 bits would leave a handful of usable steps.
     static constexpr uint16_t VACTROL_MIN_PWM = 0;     // duty 0   -> lamp 0 %
     static constexpr uint16_t VACTROL_MAX_PWM = 4095;  // duty 100% -> lamp 100 %
-    // Dimming calibration (spec §3.2): the LDR sits outside the dimmer's
-    // input window until the duty reaches VACTROL_DIM_FLOOR (lamp stays
-    // dark below it) and the light then grows non-linearly, so the slider
-    // is remapped onto the working band:
-    //     duty = floor + (1 - floor) * (percent/100)^gamma
-    // gamma < 1 lifts the low/mid slider against the exponential rise.
-    // Recalibrate with the 4-point protocol in the spec before trusting
-    // these defaults.
-    static constexpr float VACTROL_DIM_FLOOR = 0.95f;
-    static constexpr float VACTROL_GAMMA = 0.5f;
+    // Dimming calibration (spec §3.2), measured on the real rig: the lamp
+    // sits at its minimum output for every duty up to 90 %, then rises
+    // exponentially over the last 10 % of duty:
+    //     duty  0 %      -> 63 lux (off)
+    //     duty 10..75 %  -> 2290 lux (flat minimum)
+    //     duty 90 %      -> 2543 lux
+    //     duty 95 %      -> 2844 lux
+    //     duty 100 %     -> 21449 lux   (ratio 8.433x over the band)
+    // So the usable band is [VACTROL_DIM_MIN, 1.0] with an exponential
+    // L(d) = L(90%) * e^(K*(d - MIN)), K = log(RATIO)/(1-MIN) = 21.32.
+    // The slider is mapped onto that band with the *inverse* exponential
+    // so perceived light stays proportional to the slider:
+    //     p <= 0            -> duty 0 (dark guaranteed)
+    //     0 < p < 100/RATIO -> duty = MIN * p / (100/RATIO)   (ramp to the band)
+    //     p >= 100/RATIO    -> duty = MIN + log(RATIO * p/100) / K
+    // Recalibrate MIN/RATIO with the 88..100 % sweep in the spec.
+    static constexpr float VACTROL_DIM_MIN = 0.90f;     // bottom of the usable band
+    static constexpr float VACTROL_DIM_RATIO = 8.433f;  // L(100%)/L(90%) measured
     static constexpr uint32_t RELAY_MIN_SWITCH_INTERVAL_MS = 1000UL;
     static constexpr uint32_t RELAY_SETTLE_MS = 500UL;
     static constexpr float THERMAL_DERATING_START_C = 30.0f;

@@ -19,7 +19,7 @@ PlatformIO project for the ESP32-CAM (main controller) and Arduino Nano (sensor 
 | Nano UART RX       | 14         | SoftwareSerial level-shifted 5V→3.3V       |
 | Nano UART TX       | 15         | Direct connection (3.3V → Nano RX is safe) |
 | Grow light relay   | 2          | `PIN_LIGHT_RELAY` — ON = photoperiod on. Polarity follows `RELAY_ACTIVE_LOW`: Active LOW on the PCB build (`pio run -e esp32_pcb`, `WITH_PCB`), Active HIGH on the bare ESP32-CAM |
-| Vactrol dimmer PWM | 3          | `PIN_LIGHT_VACTROL_PWM` — LEDC channel 2 (0/1 reserved for the servo), 5 kHz, 12-bit duty (0–4095), inverted (duty 0 → lamp 0 %), remapped through the `VACTROL_DIM_FLOOR` / `VACTROL_GAMMA` calibration curve (spec §3.2 — the optocoupler only answers in the top few % of the duty). GPIO 3 is also UART0 RX: keep the USB-TTL adapter unplugged while the dimmer runs |
+| Vactrol dimmer PWM | 3          | `PIN_LIGHT_VACTROL_PWM` — LEDC channel 2 (0/1 reserved for the servo), 5 kHz, 12-bit duty (0–4095), inverted (duty 0 → lamp 0 %), remapped through the `VACTROL_DIM_MIN` / `VACTROL_DIM_RATIO` calibration curve (spec §3.2 — the lamp sits at its minimum until 90 % duty, then rises exponentially, so the slider is mapped with the inverse exponential). GPIO 3 is also UART0 RX: keep the USB-TTL adapter unplugged while the dimmer runs |
 | Camera flash LED   | 4          | Hard-wired to the flash LED — forced `OUTPUT`/`LOW` in `setup()` so it never lights up (software-only disconnection, no soldering) |
 
 Pin polarity and the PWM pins live in `firmware/src/esp32/main.cpp` next to
