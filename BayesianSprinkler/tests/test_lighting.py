@@ -456,6 +456,60 @@ class TestEspSync:
         # now" (500 ms settle + 120 s anti-chattering still apply).
         assert payload["rampMinutes"] == 0
 
+    def test_cycle_resyncs_when_esp_reports_the_boot_failsafe(
+        self, client, push_mock
+    ):
+        """The firmware boots into ``mode: off`` / ``autoEnabled: false``
+        and only ``POST /light`` takes it out. After a reboot our payload
+        is byte-identical, so ``payload_changed`` never fires: a fresh
+        diverging report must force the resync or the light stays dark
+        forever while the backend reports it on (spec §4.6)."""
+        client.post("/api/lighting/override", json={"on": True, "percent": 42})
+        push_mock.reset_mock()
+        api.state._esp_status = {"light": {"mode": "off", "autoEnabled": False}}
+        api.state._esp_status_updated_at = datetime.utcnow()
+        api.state._light_sync_pending = False
+        assert api.state._light_last_push is not None  # payload unchanged below
+
+        with patch.object(api.state.esp, "get_status") as get_status:
+            get_status.return_value = {
+                "light": {"mode": "manual", "autoEnabled": True}
+            }
+            assert api._lighting_cycle(api.state) is not None
+        push_mock.assert_called()
+        assert api.state._light_sync_pending is False
+
+    def test_cycle_does_not_push_when_the_esp_config_matches(
+        self, client, push_mock
+    ):
+        client.post("/api/lighting/override", json={"on": True, "percent": 42})
+        push_mock.reset_mock()
+        last = api.state._light_last_push
+        api.state._esp_status = {
+            "light": {"mode": last["mode"], "autoEnabled": last["autoEnabled"]}
+        }
+        api.state._esp_status_updated_at = datetime.utcnow()
+        api.state._light_sync_pending = False
+
+        with patch.object(api.state.esp, "get_status") as get_status:
+            assert api._lighting_cycle(api.state) is not None
+        push_mock.assert_not_called()
+        get_status.assert_not_called()  # fresh snapshot: no extra polling
+
+    def test_cycle_ignores_a_stale_esp_snapshot(self, client, push_mock):
+        """A stale report means the ESP is unreachable — there is nothing
+        to reconcile against and the push would fail anyway, so the
+        regular sync_pending retry owns that case."""
+        client.post("/api/lighting/override", json={"on": True, "percent": 42})
+        push_mock.reset_mock()
+        api.state._esp_status = {"light": {"mode": "off", "autoEnabled": False}}
+        api.state._esp_status_updated_at = datetime.utcnow() - timedelta(seconds=600)
+        api.state._light_sync_pending = False
+
+        with patch.object(api.state.esp, "get_status", side_effect=OSError("down")):
+            assert api._lighting_cycle(api.state) is not None
+        push_mock.assert_not_called()
+
 
 # ── Fresh ESP snapshot behind the panel switch (spec §4.5) ───────────────
 

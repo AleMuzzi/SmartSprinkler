@@ -399,6 +399,12 @@ def _full_watering_plan(plan: dict) -> dict[str, str]:
 # light, whose rhythm the plants depend on.
 LIGHTING_JOB_ID = "lighting_cycle"
 
+# How old an ESP snapshot may be and still be trusted to decide whether the
+# device needs a resync (``_light_esp_diverges``). The lighting cycle runs
+# every 5 min; a snapshot older than this means the ESP is unreachable and
+# the regular ``sync_pending`` retry already covers that case.
+ESP_RECONCILE_MAX_AGE_S = 90
+
 # ── Google Smart Home (docs/smart_lighting_implementation.md §6) ──────
 # Single-user action: one dimmable device ("Sole"), one agent user and
 # in-memory OAuth lifetimes (no user table, spec §6.3).
@@ -560,6 +566,37 @@ def _push_light(st: AppState, decision: dict) -> bool:
     return True
 
 
+def _light_esp_diverges(st: AppState, payload: dict) -> bool:
+    """True when the ESP's *reported* light config contradicts ours.
+
+    The firmware boots into a fail-safe (``mode: off``,
+    ``autoEnabled: false``) and only ``POST /light`` takes it out of it.
+    After a reboot — or a push that was lost while another actor was
+    driving the same ESP — our own payload stays byte-identical, so
+    ``payload_changed`` never fires and the device would stay dark
+    forever while the backend believes the light is on.
+
+    Only a *fresh* snapshot may judge: a stale one means the ESP is
+    unreachable (nothing to reconcile against — the ``sync_pending``
+    retry already covers an offline device), and a firmware that does
+    not report its light config is left alone.
+    """
+    updated = st._esp_status_updated_at
+    if updated is None:
+        return False
+    if (datetime.utcnow() - updated).total_seconds() > ESP_RECONCILE_MAX_AGE_S:
+        return False
+    reported = st._esp_status.get("light")
+    if not isinstance(reported, dict) or "mode" not in reported:
+        return False
+    if str(reported.get("mode")) != payload["mode"]:
+        return True
+    return (
+        "autoEnabled" in reported
+        and bool(reported["autoEnabled"]) != bool(payload["autoEnabled"])
+    )
+
+
 def _update_light_state_cache(st: AppState, decision: dict) -> None:
     """Refresh the Google Home state cache (spec §6.2), persisted only
     when the values actually change to avoid a DB write per cycle."""
@@ -677,6 +714,23 @@ def _lighting_cycle(st: AppState, source: str = "scheduled") -> dict | None:
             or rotation
             or source in ("config", "override", "startup")
         )
+        if not needs_push and st._esp_status_updated_at is not None:
+            # Reconcile (spec §4.6): our payload can be byte-identical while
+            # the ESP lost it — a reboot lands in the boot fail-safe
+            # (mode off / autoEnabled false) and nothing would ever push
+            # again, leaving the light dark while the backend reports it
+            # on. A fresh diverging report forces the resync; a stale one
+            # is left to the sync_pending retry (ESP unreachable).
+            _refresh_esp_status(st, max_age_s=ESP_RECONCILE_MAX_AGE_S)
+            if _light_esp_diverges(st, payload):
+                logger.warning(
+                    "ESP light config diverges from the decision "
+                    "(reported=%s, ours mode=%s autoEnabled=%s) — forcing resync",
+                    st._esp_status.get("light"),
+                    payload["mode"],
+                    payload["autoEnabled"],
+                )
+                needs_push = True
         if needs_push:
             _push_light(st, decision)
 
