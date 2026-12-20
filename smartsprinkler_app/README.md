@@ -12,6 +12,8 @@ Flutter app for manual irrigation control and real-time sensor monitoring.
 - **Start / Stop irrigation** — sends `POST /command` to the ESP with the selected plant and action
 - **Bayesian routing toggle** — when ON, watering is routed through the BayesianSprinkler server which logs the event and then triggers the ESP; when OFF, the command goes directly to the ESP
 - **Water-level notifications** — local notifications when the tank float switch triggers `water_low_alert` (requires notification permission)
+- **Watering proposals** — polls `GET /api/notifications` every 30 s (Android, background service): shows an in-app dialog with the per-plant doses when the app is in the foreground, a system notification otherwise; tapping it reopens the report — also when the app was closed, thanks to the notification launch details. A proposal already shown elsewhere (opened/read) is never re-raised, and the server does not re-send an identical proposal on the same day
+- **Watering-mode chip** — the System tab shows a "Solo notifica" banner when the server runs in `notification` mode (doses are computed but nothing is watered). Read-only: the switch lives in the portal settings
 - **Settings** — configure both the ESP URL and the Bayesian server URL
 
 ## How routing works
@@ -66,6 +68,9 @@ Configured with **internal (LAN)** and **external** URL pairs. When the phone is
 
 ```bash
 flutter run
+flutter test     # unit tests (watering report parsing/service, water alert service)
 ```
 
-Requires Flutter SDK and the `http`, `shared_preferences`, `connectivity_plus`, `flutter_local_notifications`, and `fluttertoast` packages (see `pubspec.yaml`).
+Requires Flutter SDK and the `http`, `shared_preferences`, `connectivity_plus`, `flutter_local_notifications`, `flutter_background_service`, and `fluttertoast` packages (see `pubspec.yaml`).
+
+> **iOS limitation**: `flutter_background_service` runs with `autoStart: false` on iOS, so proposal/water-level notifications reach a *closed* app on Android only; on iOS they appear only while the app is running.

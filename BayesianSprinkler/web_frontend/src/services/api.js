@@ -258,6 +258,70 @@ export async function setServicePaused(paused) {
   return res.json()
 }
 
+export async function fetchWateringMode() {
+  const { bayesianUrl } = getSettings()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/service/config`)
+  if (!res.ok) throw new Error(`Watering mode fetch failed: ${res.status}`)
+  const data = await res.json()
+  const mode = data.config?.watering_mode
+  return mode === 'notification' || mode === 'custom' ? mode : 'automatic'
+}
+
+// The per-plant plan is persisted as a JSON blob in service_config.
+export function parseWateringPlan(raw) {
+  if (!raw) return {}
+  try {
+    const plan = JSON.parse(raw)
+    return plan && typeof plan === 'object' ? plan : {}
+  } catch {
+    return {}
+  }
+}
+
+export async function setWateringMode(mode, plan) {
+  const { bayesianUrl } = getSettings()
+  const body = mode === 'custom' && plan ? { mode, plan } : { mode }
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/service/watering-mode`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) throw new Error(`Watering mode save failed: ${res.status}`)
+  return res.json()
+}
+
+// ── Watering notifications (bell / mobile app) ────────────────────────
+// The server owns the history and the unread badge so the portal and the
+// app always agree on what has already been seen.
+
+export async function fetchNotifications(limit = 50) {
+  const { bayesianUrl } = getSettings()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/notifications?limit=${limit}`)
+  if (!res.ok) throw new Error(`Notifications fetch failed: ${res.status}`)
+  return res.json()
+}
+
+export async function openNotification(id) {
+  const { bayesianUrl } = getSettings()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/notifications/${id}/open`, { method: 'POST' })
+  if (!res.ok) throw new Error(`Notification open failed: ${res.status}`)
+  return res.json()
+}
+
+export async function readNotification(id) {
+  const { bayesianUrl } = getSettings()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/notifications/${id}/read`, { method: 'POST' })
+  if (!res.ok) throw new Error(`Notification read failed: ${res.status}`)
+  return res.json()
+}
+
+export async function readAllNotifications() {
+  const { bayesianUrl } = getSettings()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/notifications/read-all`, { method: 'POST' })
+  if (!res.ok) throw new Error(`Notifications read-all failed: ${res.status}`)
+  return res.json()
+}
+
 export async function fetchCharts({ startDate = null, endDate = null, bucket = '1h' } = {}) {
   const { bayesianUrl } = getSettings()
   const params = new URLSearchParams()
@@ -268,6 +332,68 @@ export async function fetchCharts({ startDate = null, endDate = null, bucket = '
   const url = `${bayesianUrl}/api/charts${qs ? '?' + qs : ''}`
   const res = await fetchWithTimeout(url)
   if (!res.ok) throw new Error(`Charts fetch failed: ${res.status}`)
+  return res.json()
+}
+
+// ── Grow light (docs/smart_lighting_implementation.md §4.5) ────────────
+// Always through the centralised client (base URL from settings), never a
+// raw fetch, so the resolved-URL fix stays in one place.
+
+export async function fetchLightingStatus() {
+  const { bayesianUrl } = getSettings()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/lighting/status`)
+  if (!res.ok) throw new Error(`Lighting status fetch failed: ${res.status}`)
+  return res.json()
+}
+
+// Partial config update: only the fields present in ``patch`` are merged
+// server-side, so the settings panel can save the illumination block alone.
+export async function setLightingConfig(patch) {
+  const { bayesianUrl } = getSettings()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/lighting/config`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!res.ok) {
+    let msg = `Lighting config save failed: ${res.status}`
+    try {
+      const body = await res.json()
+      if (body?.detail) msg = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)
+    } catch { /* keep the status-based message */ }
+    throw new Error(msg)
+  }
+  return res.json()
+}
+
+// Manual override from the panel: {clear:true} returns to automatic, any
+// other call needs ``on`` plus the brightness the slider commands.
+export async function lightingOverride({ clear = false, on = null, percent = null, expiresAt = null } = {}) {
+  const { bayesianUrl } = getSettings()
+  const body = { clear }
+  if (!clear) {
+    body.on = on
+    if (percent !== null && percent !== undefined) body.percent = percent
+    if (expiresAt) body.expiresAt = expiresAt
+  }
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/lighting/override`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) throw new Error(`Lighting override failed: ${res.status}`)
+  return res.json()
+}
+
+export async function fetchLightingHistory({ startDate = null, endDate = null, limit = 2000 } = {}) {
+  const { bayesianUrl } = getSettings()
+  const params = new URLSearchParams()
+  if (startDate) params.set('start_date', startDate)
+  if (endDate) params.set('end_date', endDate)
+  if (limit) params.set('limit', String(limit))
+  const qs = params.toString()
+  const res = await fetchWithTimeout(`${bayesianUrl}/api/lighting/history${qs ? '?' + qs : ''}`)
+  if (!res.ok) throw new Error(`Lighting history fetch failed: ${res.status}`)
   return res.json()
 }
 

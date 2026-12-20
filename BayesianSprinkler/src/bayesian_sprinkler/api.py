@@ -1,19 +1,23 @@
 import logging
+import json
 import os
 import re
+import secrets
 import time
 import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from threading import Lock
+from typing import Literal
+from urllib.parse import quote
 
 import yaml
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from bayesian_sprinkler.audit_log import (
     init_audit_table,
@@ -26,16 +30,26 @@ from bayesian_sprinkler.audit_log import (
     delete_esp_events_older_than,
 )
 from bayesian_sprinkler.bayesian_network import SmartSprinklerBN
+from bayesian_sprinkler import lighting_profiles
 from bayesian_sprinkler.database import (
     init_db,
     insert_record,
     insert_plant_telemetry,
     get_plant_telemetry,
+    insert_light_record,
+    get_light_history,
     get_service_config,
     set_service_config,
     get_all_service_config,
     get_cistern_level,
     set_cistern_level,
+    insert_notification,
+    notification_exists_with,
+    list_notifications,
+    mark_notification_opened,
+    mark_notification_read,
+    mark_all_notifications_read,
+    unread_notifications_count,
 )
 from bayesian_sprinkler.local_time import configure as configure_timezone
 from bayesian_sprinkler.local_time import now as now_local
@@ -68,6 +82,47 @@ class AppState:
         self._cistern_level_ml: float = 30000.0  # default; reset by create_app from config
         self._last_watered_doses: dict[str, float] = {}
         self._service_paused: bool = False
+        # Watering behaviour: "automatic" dispenses water as soon as the
+        # inference cycle asks for it; "notification" only computes the same
+        # doses and notifies the clients instead; "custom" waters the plants
+        # whose entry in ``_watering_plan`` is "automatic" and notifies for
+        # the ones marked "notification". Persisted in service_config
+        # so the portal, the app and the hourly job all agree on it.
+        self._watering_mode: str = "automatic"
+        # {plant_id: "automatic" | "notification"} — only consulted in
+        # "custom" mode; a plant absent from the plan counts as "automatic".
+        self._watering_plan: dict[str, str] = {}
+        # Grow light (docs/smart_lighting_implementation.md §4). The
+        # effective config is config.yaml ``lighting:`` overridden by the
+        # service_config key ``lighting_config`` (watering_plan pattern).
+        self._lighting_config: dict = {}
+        # Manual override from the portal panel or Google Home:
+        # {"source": "panel"|"google", "on": bool, "percent": float,
+        #  "expires_at": aware datetime | None}. ``None`` = automatic mode.
+        self._light_override: dict | None = None
+        # Thermal-protection hysteresis flag: set above temp_emergency_c,
+        # cleared only below temp_resume_c (owned by apply_derating).
+        self._light_emergency: bool = False
+        # Last payload pushed to the ESP + retry flag: a failed push keeps
+        # the state on the server and is re-sent on the next cycle (§4.6).
+        self._light_last_push: dict | None = None
+        self._light_sync_pending: bool = False
+        # Google Home QUERY/EXECUTE cache (service_config key
+        # ``light_state_cache``): {"on": bool, "brightness": 0-100}.
+        self._light_state_cache: dict = {"on": False, "brightness": 0}
+        # Effective profile seen by the previous cycle — a change against
+        # this value is what writes the "rotazione: <profilo>" history row.
+        self._light_last_profile: str | None = None
+        # Previous thermal state, to notify only on transitions.
+        self._light_last_thermal: str | None = None
+        # Google Home account linking (spec §6.3): single user, no user
+        # table. Codes and access tokens stay in-memory (single-use,
+        # 120 s / 1 h); the refresh token is persisted in service_config
+        # so a redeploy doesn't orphan Google's grant (401 on intents +
+        # invalid_grant on refresh → device offline until re-linking).
+        self._google_codes: dict[str, datetime] = {}
+        self._google_access: dict[str, datetime] = {}
+        self._google_refresh: str | None = None
 
 
 state = AppState()
@@ -113,6 +168,88 @@ def _plant_from_message(message: str, plants_cfg: dict) -> str | None:
 class ManualWaterRequest(BaseModel):
     plant_type: str
     dose_ml: float | None = None
+
+
+# Watering modes understood by the server. Kept as a Literal on the request
+# model so FastAPI rejects anything else with a 422. ``custom`` follows the
+# per-plant plan sent alongside the mode.
+WateringMode = Literal["automatic", "notification", "custom"]
+
+# Per-plant action inside ``custom`` mode.
+PlantWateringAction = Literal["automatic", "notification"]
+
+
+class WateringModeRequest(BaseModel):
+    mode: WateringMode
+    # Only meaningful for ``custom``: ``{plant_id: "automatic"|"notification"}``.
+    # Plants missing from the plan default to ``automatic``.
+    plan: dict[str, PlantWateringAction] | None = None
+
+
+# ── Grow light (docs/smart_lighting_implementation.md §4) ────────────
+
+LightProfile = Literal[
+    "ADULT_VEGETATIVE", "FLOWERING_FRUITING", "OVERWINTERING"
+]
+LightLocation = Literal["indoor", "outdoor"]
+LightProfileMode = Literal["auto", "manual"]
+
+
+class LightingProfilePatch(BaseModel):
+    """Partial edit of one growth profile (only provided fields applied)."""
+
+    photoperiod_hours: float | None = Field(default=None, ge=1, le=24)
+    intensity_percent: float | None = Field(default=None, ge=0, le=100)
+    intensity_range: list[float] | None = None
+
+
+class LightingConfigRequest(BaseModel):
+    """Partial update of the lighting config (spec §4.4 / §4.5).
+
+    Only the fields actually present in the payload are merged over the
+    current config, so the portal can save a single field without sending
+    the whole section back. Unknown/invalid values are rejected with 422,
+    mirroring ``POST /api/service/watering-mode``.
+    """
+
+    useLocation: LightLocation | None = None
+    profile_mode: LightProfileMode | None = None
+    profile: LightProfile | None = None
+    photoperiod_start: str | None = Field(
+        default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$"
+    )
+    photoperiod_hours: float | None = Field(default=None, ge=1, le=24)
+    ramp_minutes: int | None = Field(default=None, ge=1, le=240)
+    temp_derating_start_c: float | None = Field(default=None, ge=0, le=100)
+    temp_emergency_c: float | None = Field(default=None, ge=0, le=100)
+    temp_resume_c: float | None = Field(default=None, ge=0, le=100)
+    driver_max_percent: float | None = Field(default=None, ge=0, le=100)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    tz_longitude: float | None = Field(default=None, ge=-180, le=180)
+    profiles: dict[LightProfile, LightingProfilePatch] | None = None
+    # Seasonal rotation start dates ("MM-DD"); validated in the endpoint
+    # because the pattern has to apply per dict value (422 on malformed).
+    seasonal_windows: dict[str, str] | None = None
+
+
+class LightingOverrideRequest(BaseModel):
+    """Manual override from the portal panel (spec §4.5).
+
+    ``clear=True`` drops the override and returns to automatic mode; any
+    other request must say whether the light is on. ``expiresAt`` (ISO,
+    optional) brings the light back to the previous mode on expiry.
+    """
+
+    clear: bool = False
+    on: bool | None = None
+    percent: float | None = Field(default=None, ge=0, le=100)
+    expiresAt: datetime | None = None
+
+    @model_validator(mode="after")
+    def _require_on_unless_clear(self):
+        if not self.clear and self.on is None:
+            raise ValueError("'on' is required unless 'clear' is true")
+        return self
 
 
 class EvidenceNode(BaseModel):
@@ -221,6 +358,543 @@ def _unschedule_inference(st: AppState) -> None:
         pass  # APScheduler raises JobLookupError when the job is absent
 
 
+def _load_watering_plan() -> dict[str, str]:
+    """Read the persisted per-plant plan, dropping malformed/unknown entries.
+
+    Stored as a JSON blob in ``service_config`` so the portal, the app and
+    the hourly job all see the same plan. Anything unexpected degrades to an
+    empty plan (= every plant automatic) rather than failing startup.
+    """
+    raw = get_service_config("watering_plan")
+    if not raw:
+        return {}
+    try:
+        saved = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring malformed watering_plan in service_config")
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    return {
+        plant: action
+        for plant, action in saved.items()
+        if action in ("automatic", "notification")
+    }
+
+
+def _full_watering_plan(plan: dict) -> dict[str, str]:
+    """Expand a partial plan to every configured plant (missing → automatic)."""
+    plants = (state.config or {}).get("plants", {})
+    return {
+        name: "notification" if plan.get(name) == "notification" else "automatic"
+        for name in plants
+    }
+
+
+# ── Grow light core (docs/smart_lighting_implementation.md §4) ───────
+
+# The lighting job runs every few minutes (the photoperiod edges and the
+# seasonal rotation only need minute-level granularity) and is independent
+# from the irrigation inference job: pausing watering does not stop the
+# light, whose rhythm the plants depend on.
+LIGHTING_JOB_ID = "lighting_cycle"
+
+# How old an ESP snapshot may be and still be trusted to decide whether the
+# device needs a resync (``_light_esp_diverges``). The lighting cycle runs
+# every 5 min; a snapshot older than this means the ESP is unreachable and
+# the regular ``sync_pending`` retry already covers that case.
+ESP_RECONCILE_MAX_AGE_S = 90
+
+# ── Google Smart Home (docs/smart_lighting_implementation.md §6) ──────
+# Single-user action: one dimmable device ("Sole"), one agent user and
+# in-memory OAuth lifetimes (no user table, spec §6.3).
+GOOGLE_AGENT_USER_ID = "smartsprinkler-user"
+GOOGLE_DEVICE_ID = "sole"
+GOOGLE_TOKEN_TTL_SECONDS = 3600
+GOOGLE_CODE_TTL_SECONDS = 120
+
+
+def _merge_lighting_config(base: dict, override: dict) -> dict:
+    """Merge service_config overrides over the config.yaml defaults.
+
+    Shallow everywhere except ``profiles``, which merges per profile so a
+    partial edit (e.g. only ``intensity_percent``) keeps the untouched
+    fields of that profile (spec §4.4: profiles are edited as a state but
+    never lose their unspecified fields).
+    """
+    merged = {**(base or {}), **(override or {})}
+    base_profiles = (base or {}).get("profiles")
+    over_profiles = (override or {}).get("profiles")
+    if isinstance(base_profiles, dict) and isinstance(over_profiles, dict):
+        profiles = {name: dict(values) for name, values in base_profiles.items()}
+        for name, values in over_profiles.items():
+            if isinstance(values, dict) and isinstance(profiles.get(name), dict):
+                profiles[name] = {**profiles[name], **values}
+            else:
+                profiles[name] = values
+        merged["profiles"] = profiles
+    return merged
+
+
+def _effective_lighting_config() -> dict:
+    """config.yaml ``lighting:`` overlaid with service_config overrides,
+    with every profile completed over the module defaults so partial
+    configs can never produce a profile missing its fields."""
+    merged = _merge_lighting_config(
+        (state.config or {}).get("lighting") or {}, state._lighting_config
+    )
+    raw_profiles = merged.get("profiles") or {}
+    merged["profiles"] = {
+        name: {
+            **lighting_profiles.DEFAULT_PROFILES[name],
+            **(raw_profiles.get(name) or {}),
+        }
+        for name in lighting_profiles.PROFILE_NAMES
+    }
+    return merged
+
+
+def _load_lighting_config() -> dict:
+    """Persisted lighting overrides from service_config (watering_plan
+    pattern). Anything malformed degrades to an empty dict (= config.yaml
+    defaults) rather than failing startup."""
+    raw = get_service_config("lighting_config")
+    if not raw:
+        return {}
+    try:
+        saved = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring malformed lighting_config in service_config")
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def _load_light_state_cache() -> dict:
+    """Google Home QUERY cache (service_config ``light_state_cache``)."""
+    raw = get_service_config("light_state_cache")
+    if raw:
+        try:
+            saved = json.loads(raw)
+            if isinstance(saved, dict) and "on" in saved and "brightness" in saved:
+                return {"on": bool(saved["on"]), "brightness": int(saved["brightness"])}
+        except (TypeError, ValueError):
+            logger.warning("Ignoring malformed light_state_cache in service_config")
+    return {"on": False, "brightness": 0}
+
+
+def _light_temperature(st: AppState) -> float | None:
+    """Ambient temperature for the thermal derating: live ESP reading
+    first, cached forecast as fallback (same resolution order as the
+    irrigation cycle), ``None`` when neither source has a usable value."""
+    temp, _t_src, _humid, _h_src = _resolve_ambient(
+        st._esp_status, st._cached_weather
+    )
+    return temp
+
+
+def _as_bool(value) -> bool | None:
+    """Coerce the ESP's text serialisation (``"on"``/``"1"``/``true``) to a
+    bool; ``None`` when the value is missing or unrecognised."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("on", "1", "true", "yes"):
+            return True
+        if text in ("off", "0", "false", "no"):
+            return False
+    return None
+
+
+def _expire_light_override(st: AppState, now: datetime) -> bool:
+    """Drop an override past its ``expires_at`` (spec §4.5: expiry returns
+    to the previous mode). Returns True when one expired this cycle."""
+    override = st._light_override
+    if override is None:
+        return False
+    expires_at = override.get("expires_at")
+    if expires_at is None or now < expires_at:
+        return False
+    st._light_override = None
+    log_event(
+        "lighting",
+        "Lighting override expired",
+        details=(
+            f"source={override.get('source')} "
+            f"percent={override.get('percent')} → automatica"
+        ),
+        level="info",
+    )
+    return True
+
+
+def _light_current_percent(st: AppState, decision: dict) -> float:
+    """Best-known current intensity: the ESP-reported value when it sent a
+    ``light`` block, otherwise the target while the relay is on, else 0."""
+    esp_light = st._esp_status.get("light")
+    reported = _to_float(esp_light.get("currentPercent")) if isinstance(esp_light, dict) else None
+    if reported is not None:
+        return reported
+    return float(decision["targetPercent"]) if decision["targetPercent"] > 0 else 0.0
+
+
+def _push_light(st: AppState, decision: dict) -> bool:
+    """Send the resolved config to the ESP via ``POST /light`` (§4.6).
+
+    A failed push never loses state: the decision stays on the server and
+    ``_light_sync_pending`` keeps the payload flagged for the next cycle.
+    """
+    payload = lighting_profiles.light_payload(decision)
+    if st.esp is None:
+        st._light_sync_pending = True
+        return False
+    try:
+        st.esp.post_light(payload)
+    except Exception as exc:
+        st._light_sync_pending = True
+        logger.warning(
+            "Light config push to ESP failed — will retry next cycle: %s", exc
+        )
+        return False
+    st._light_sync_pending = False
+    st._light_last_push = payload
+    # The ESP acted on this command: pull its report back immediately so the
+    # panel switch does not keep reasoning on the previous relay position.
+    _refresh_esp_status(st, force=True)
+    return True
+
+
+def _light_esp_diverges(st: AppState, payload: dict) -> bool:
+    """True when the ESP's *reported* light config contradicts ours.
+
+    The firmware boots into a fail-safe (``mode: off``,
+    ``autoEnabled: false``) and only ``POST /light`` takes it out of it.
+    After a reboot — or a push that was lost while another actor was
+    driving the same ESP — our own payload stays byte-identical, so
+    ``payload_changed`` never fires and the device would stay dark
+    forever while the backend believes the light is on.
+
+    Only a *fresh* snapshot may judge: a stale one means the ESP is
+    unreachable (nothing to reconcile against — the ``sync_pending``
+    retry already covers an offline device), and a firmware that does
+    not report its light config is left alone.
+    """
+    updated = st._esp_status_updated_at
+    if updated is None:
+        return False
+    if (datetime.utcnow() - updated).total_seconds() > ESP_RECONCILE_MAX_AGE_S:
+        return False
+    reported = st._esp_status.get("light")
+    if not isinstance(reported, dict) or "mode" not in reported:
+        return False
+    if str(reported.get("mode")) != payload["mode"]:
+        return True
+    return (
+        "autoEnabled" in reported
+        and bool(reported["autoEnabled"]) != bool(payload["autoEnabled"])
+    )
+
+
+def _update_light_state_cache(st: AppState, decision: dict) -> None:
+    """Refresh the Google Home state cache (spec §6.2), persisted only
+    when the values actually change to avoid a DB write per cycle."""
+    cache = {
+        "on": bool(decision["targetPercent"] > 0),
+        "brightness": int(round(decision["targetPercent"])),
+    }
+    current = {
+        "on": st._light_state_cache.get("on"),
+        "brightness": st._light_state_cache.get("brightness"),
+    }
+    if cache != current:
+        st._light_state_cache = cache
+        set_service_config("light_state_cache", json.dumps(cache))
+
+
+def _record_light_decision(st: AppState, decision: dict, reason: str) -> None:
+    """One ``light_history`` row for the given decision/reason."""
+    insert_light_record(
+        mode=decision["mode"],
+        profile=decision["profile"],
+        current_percent=_light_current_percent(st, decision),
+        target_percent=decision["targetPercent"],
+        relay=decision["targetPercent"] > 0,
+        state=decision["state"],
+        temperature_c=decision["temperature_c"],
+        reason=reason,
+    )
+
+
+def _notify_light_thermal(kind: str) -> None:
+    """Day-scoped notification on thermal-protection transitions (§4.7).
+
+    Title/body are static per kind on purpose: ``notification_exists_with``
+    dedups on (title, body, current day), so a fluctuating temperature
+    would otherwise re-notify on every cycle.
+    """
+    if kind == "emergency":
+        title = "Protezione termica luce"
+        body = (
+            "Luce spenta per surriscaldamento: si riattiva solo quando la "
+            "temperatura scende sotto la soglia di ripresa."
+        )
+    else:
+        title = "Derating termico luce"
+        body = (
+            "Intensità della luce ridotta automaticamente per temperatura "
+            "elevata."
+        )
+    if notification_exists_with(title, body):
+        return
+    insert_notification("lighting", {}, title, body)
+
+
+def _decide_now(st: AppState, now: datetime | None = None) -> dict:
+    """Current lighting decision without side effects (status endpoint)."""
+    return lighting_profiles.decide(
+        _effective_lighting_config(),
+        now or now_local(),
+        _light_temperature(st),
+        st._light_override,
+        st._light_emergency,
+    )
+
+
+def _apply_and_sync(st: AppState, reason: str) -> dict:
+    """Recompute after an accepted config/override change: push to the ESP,
+    write the history row and refresh the Google cache (spec §4.6)."""
+    now = now_local()
+    _expire_light_override(st, now)
+    decision = lighting_profiles.decide(
+        _effective_lighting_config(), now, _light_temperature(st),
+        st._light_override, st._light_emergency,
+    )
+    st._light_emergency = decision["emergencyActive"]
+    _push_light(st, decision)
+    _record_light_decision(st, decision, reason)
+    st._light_last_profile = decision["profile"]
+    st._light_last_thermal = decision["thermalState"]
+    _update_light_state_cache(st, decision)
+    return decision
+
+
+def _lighting_cycle(st: AppState, source: str = "scheduled") -> dict | None:
+    """One grow-light decision cycle (scheduler + startup + retries).
+
+    Computes the effective decision (profile/rotation, photoperiod,
+    override, thermal derating), pushes it to the ESP when the payload
+    changed or a previous push is still pending, writes ``light_history``
+    rows only on meaningful transitions and notifies on thermal
+    protection. Never raises: a failed push just flags the retry (§4.6).
+    """
+    try:
+        now = now_local()
+        expired = _expire_light_override(st, now)
+        decision = lighting_profiles.decide(
+            _effective_lighting_config(), now, _light_temperature(st),
+            st._light_override, st._light_emergency,
+        )
+        st._light_emergency = decision["emergencyActive"]
+
+        rotation = (
+            decision["profile_source"] == "seasonal_rotation"
+            and st._light_last_profile is not None
+            and st._light_last_profile != decision["profile"]
+            # Spec §4.2: outdoor suppresses the automatic side entirely, so
+            # no rotation row is written while autoSuppressed.
+            and not decision["autoSuppressed"]
+        )
+        payload = lighting_profiles.light_payload(decision)
+        payload_changed = payload != st._light_last_push
+        needs_push = (
+            st._light_sync_pending
+            or payload_changed
+            or rotation
+            or source in ("config", "override", "startup")
+        )
+        if not needs_push and st._esp_status_updated_at is not None:
+            # Reconcile (spec §4.6): our payload can be byte-identical while
+            # the ESP lost it — a reboot lands in the boot fail-safe
+            # (mode off / autoEnabled false) and nothing would ever push
+            # again, leaving the light dark while the backend reports it
+            # on. A fresh diverging report forces the resync; a stale one
+            # is left to the sync_pending retry (ESP unreachable).
+            _refresh_esp_status(st, max_age_s=ESP_RECONCILE_MAX_AGE_S)
+            if _light_esp_diverges(st, payload):
+                logger.warning(
+                    "ESP light config diverges from the decision "
+                    "(reported=%s, ours mode=%s autoEnabled=%s) — forcing resync",
+                    st._esp_status.get("light"),
+                    payload["mode"],
+                    payload["autoEnabled"],
+                )
+                needs_push = True
+        if needs_push:
+            _push_light(st, decision)
+
+        reasons: list[str] = []
+        if rotation:
+            reasons.append(f"rotazione: {decision['profile']}")
+            log_event(
+                "lighting",
+                f"Lighting profile rotated: {decision['profile']}",
+                details=(
+                    f"previous={st._light_last_profile} "
+                    f"next={decision['profile']} "
+                    f"next_switch_at={decision['next_switch_at']}"
+                ),
+                level="info",
+            )
+        if expired:
+            reasons.append("override scaduto — ritorno automatica")
+
+        thermal = decision["thermalState"]
+        thermal_changed = thermal != st._light_last_thermal
+        if thermal_changed and thermal in ("throttle", "emergency_off"):
+            reasons.append(decision["decision"])
+            _notify_light_thermal(
+                "emergency" if thermal == "emergency_off" else "throttle"
+            )
+        st._light_last_thermal = thermal
+
+        if not reasons and (payload_changed or st._light_last_profile is None):
+            # First cycle of the process (baseline row) or a real change in
+            # mode/target/window — the decision text is the reason.
+            reasons.append(decision["decision"])
+
+        for reason in reasons:
+            _record_light_decision(st, decision, reason)
+
+        st._light_last_profile = decision["profile"]
+        _update_light_state_cache(st, decision)
+        return decision
+    except Exception:
+        logger.exception("Lighting cycle failed (source=%s)", source)
+        return None
+
+
+def _apply_light_override(st: AppState, on: bool, percent: float | None,
+                          expires_at: datetime | None, source: str) -> dict:
+    """Set a manual override (portal panel or Google Home, §6.4).
+
+    Works in every position: manual commands are never suppressed by
+    ``useLocation: outdoor``, only the automatic side is. Thermal
+    protection still applies on top inside ``decide``.
+    """
+    now = now_local()
+    if expires_at is not None and expires_at.tzinfo is None:
+        # Naive ISO payloads are interpreted in local time so they can be
+        # compared against the aware ``now`` without a TypeError.
+        expires_at = expires_at.replace(tzinfo=now.tzinfo)
+    if on and percent is None:
+        # Google's OnOff carries no brightness: restore the last level.
+        percent = float(st._light_state_cache.get("brightness") or 100)
+    st._light_override = {
+        "source": source,
+        "on": bool(on),
+        "percent": float(percent or 0.0),
+        "expires_at": expires_at,
+    }
+    reason = (
+        f"override {source} — {float(percent or 0):.0f}%"
+        if on else f"override {source} — spenta"
+    )
+    log_event(
+        "lighting",
+        f"Lighting override applied ({source})",
+        details=(
+            f"on={on} percent={percent} "
+            f"expires_at={expires_at.isoformat() if expires_at else 'none'}"
+        ),
+        level="info",
+    )
+    return _apply_and_sync(st, reason)
+
+
+def _clear_light_override(st: AppState) -> dict:
+    """Drop the override and return to automatic mode (§6.4)."""
+    st._light_override = None
+    log_event(
+        "lighting",
+        "Lighting override cleared",
+        details="ritorno alla modalità automatica",
+        level="info",
+    )
+    return _apply_and_sync(st, "automatica ripristinata")
+
+
+def _light_override_payload(st: AppState) -> dict | None:
+    """JSON-safe view of the active override for the status endpoint."""
+    override = st._light_override
+    if override is None:
+        return None
+    expires_at = override.get("expires_at")
+    return {
+        "source": override.get("source", "panel"),
+        "on": bool(override.get("on")),
+        "percent": float(override.get("percent") or 0),
+        "expiresAt": expires_at.isoformat() if expires_at else None,
+    }
+
+
+def _light_status_payload(st: AppState) -> dict:
+    """``GET /api/lighting/status`` body (spec §4.5): the live decision
+    plus what the ESP last reported about the physical light."""
+    # The switch on the panel reads ``relay`` from here to decide the next
+    # command, so the snapshot must be fresh: the ESP can flip the relay on
+    # its own (anti-chattering release, thermal, photoperiod) between pushes.
+    _refresh_esp_status(st)
+    decision = _decide_now(st)
+    esp_light = st._esp_status.get("light")
+    esp_light = esp_light if isinstance(esp_light, dict) else {}
+
+    target = float(decision["targetPercent"])
+    relay = _as_bool(esp_light.get("relay"))
+    if relay is None:
+        relay = target > 0
+    current = _light_current_percent(st, decision)
+    pwm = _to_float(esp_light.get("appliedPwm"))
+    if pwm is None:
+        # Inverted Vactrol: 100 % light = PWM 0 (spec §1). 12-bit duty
+        # (spec §3.2): the firmware reports 0..4095, so the offline
+        # fallback must use the same scale.
+        pwm = round((100.0 - target) / 100.0 * 4095)
+    time_synced = _as_bool(esp_light.get("timeSynced"))
+
+    return {
+        "mode": decision["mode"],
+        "state": decision["state"],
+        "decision": decision["decision"],
+        "profile": decision["profile"],
+        "profile_label": decision["profile_label"],
+        "profile_mode": decision["profile_mode"],
+        "profile_source": decision["profile_source"],
+        "next_switch_at": decision["next_switch_at"],
+        "useLocation": decision["useLocation"],
+        "autoSuppressed": decision["autoSuppressed"],
+        "reason": decision["suppression_reason"],
+        "autoEnabled": decision["autoEnabled"],
+        "photoperiod_start": decision["photoperiod_start"],
+        "photoperiod_end": decision["photoperiod_end"],
+        "inPhotoperiod": decision["inPhotoperiod"],
+        "basePercent": decision["basePercent"],
+        "targetPercent": decision["targetPercent"],
+        "thermalState": decision["thermalState"],
+        "emergencyActive": decision["emergencyActive"],
+        "temperature_c": decision["temperature_c"],
+        "rampMinutes": decision["rampMinutes"],
+        "relay": bool(relay),
+        "currentPercent": round(current, 1),
+        "pwm": int(pwm),
+        "timeSynced": time_synced,
+        "override": _light_override_payload(st),
+        "syncPending": st._light_sync_pending,
+        "config": _effective_lighting_config(),
+    }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 15-day on-server retention for ESP events (matches the firmware's own
@@ -229,11 +903,26 @@ async def lifespan(app: FastAPI):
     if deleted:
         logger.info("Pruned %d stale ESP events (retention 15 days)", deleted)
     state._service_paused = get_service_config("paused", "0") == "1"
+    saved_mode = get_service_config("watering_mode", "automatic")
+    state._watering_mode = (
+        saved_mode
+        if saved_mode in ("automatic", "notification", "custom")
+        else "automatic"
+    )
+    state._watering_plan = _load_watering_plan()
     state.scheduler = BackgroundScheduler()
     state.scheduler.add_job(
         func=lambda: _poll_weather(state),
         trigger=IntervalTrigger(minutes=30),
         id="weather_poll",
+        replace_existing=True,
+    )
+    # Grow light: independent from the irrigation job — pausing watering
+    # must not stop the photoperiod the plants depend on (spec §4.6).
+    state.scheduler.add_job(
+        func=lambda: _lighting_cycle(state),
+        trigger=IntervalTrigger(minutes=5),
+        id=LIGHTING_JOB_ID,
         replace_existing=True,
     )
     # The inference job is only scheduled when the service is active. When it
@@ -245,6 +934,10 @@ async def lifespan(app: FastAPI):
     _poll_weather(state)
     if not state._service_paused:
         _inference_cycle(state)
+    # First lighting push: the firmware keeps ``autoEnabled: false`` (no
+    # scheduled ignition) until the backend sends its resolved config —
+    # fail-safe default, spec §1. Runs regardless of the watering pause.
+    _lighting_cycle(state, source="startup")
     logger.info("API server started — scheduler running")
     yield
     if state.scheduler:
@@ -261,6 +954,25 @@ def create_app(config: dict) -> FastAPI:
     init_audit_table()
     init_esp_events_table()
     state.config = config
+    # Grow light runtime state. Loaded here (not in the lifespan) because
+    # the test suite builds the app without entering the lifespan context,
+    # and every create_app must start from persisted state + clean runtime
+    # flags instead of leaking the previous instance's singleton values.
+    state._lighting_config = _load_lighting_config()
+    state._light_state_cache = _load_light_state_cache()
+    state._light_override = None
+    state._light_emergency = False
+    state._light_last_push = None
+    state._light_sync_pending = False
+    state._light_last_profile = None
+    state._light_last_thermal = None
+    # Google Home OAuth: codes/access tokens are short-lived and live in
+    # memory only, but the refresh token is reloaded from service_config —
+    # without it every redeploy wiped Google's grant and the integration
+    # went offline (spec §6.3, single user, no user table).
+    state._google_codes = {}
+    state._google_access = {}
+    state._google_refresh = get_service_config("google_refresh_token")
     configure_timezone(config.get("timezone", "Europe/Rome"))
     state.bn = SmartSprinklerBN(config["plants"])
     state.esp = ESP32Client(
@@ -751,19 +1463,35 @@ def _register_routes(app: FastAPI):
     def inference_run():
         """Trigger a full inference cycle on demand (same code path as the
         hourly schedule). Returns which plants were watered so the UI can
-        confirm the effect without waiting for the next scheduled run."""
-        watered = _inference_cycle(state)
-        if watered is None:
+        confirm the effect without waiting for the next scheduled run.
+
+        In ``notification`` mode nothing is dispensed: the same doses are
+        computed, persisted as a notification and reported back with
+        ``mode`` so the caller can show the matching message. In ``custom``
+        mode ``watered`` and ``proposed`` split the plants per the plan.
+        """
+        outcome = _inference_cycle(state, source="manual")
+        if outcome is None:
             raise HTTPException(
                 503, "Inference failed — check server/ESP logs for details"
             )
+        watered = outcome["watered"]
+        proposed = outcome["proposed"]
         log_event(
             "inference",
             "Manual inference triggered",
-            details=f"watered={list(watered.keys())}",
+            details=(
+                f"watered={list(watered.keys())} proposed={list(proposed.keys())} "
+                f"mode={state._watering_mode}"
+            ),
             level="info",
         )
-        return {"status": "ok", "watered": watered}
+        return {
+            "status": "ok",
+            "watered": watered,
+            "proposed": proposed,
+            "mode": state._watering_mode,
+        }
 
     @app.get(
         "/api/service/config",
@@ -813,6 +1541,675 @@ def _register_routes(app: FastAPI):
     )
     def service_resume():
         return _set_service_paused(False)
+
+    @app.post(
+        "/api/service/watering-mode",
+        tags=["Service"],
+        summary="Switch between automatic watering and notification-only",
+        responses={
+            200: {"description": "Mode persisted"},
+            422: {"description": "Unknown watering mode"},
+        },
+    )
+    def set_watering_mode(req: WateringModeRequest):
+        """Persist the watering mode used by every inference cycle.
+
+        ``automatic`` (default) dispenses water immediately; ``notification``
+        only computes the doses and stores a notification for the clients;
+        ``custom`` mixes both, following ``plan`` plant by plant.
+        """
+        if req.plan is not None:
+            unknown = set(req.plan) - set((state.config or {}).get("plants", {}))
+            if unknown:
+                raise HTTPException(
+                    422, f"Unknown plant(s): {', '.join(sorted(unknown))}"
+                )
+        previous = state._watering_mode
+        state._watering_mode = req.mode
+        set_service_config("watering_mode", req.mode)
+        if req.plan is not None:
+            state._watering_plan = _full_watering_plan(req.plan)
+            set_service_config("watering_plan", json.dumps(state._watering_plan))
+        logger.info(
+            "Watering mode: %s → %s (plan=%s)",
+            previous, req.mode, state._watering_plan or "all automatic",
+        )
+        log_event(
+            "inference",
+            "Watering mode changed",
+            details=(
+                f"mode={req.mode} previous={previous} "
+                f"plan={json.dumps(state._watering_plan) if state._watering_plan else 'all automatic'}"
+            ),
+            level="info",
+        )
+        return {
+            "status": "ok",
+            "mode": req.mode,
+            "previous": previous,
+            "plan": dict(state._watering_plan),
+        }
+
+    @app.get(
+        "/api/notifications",
+        tags=["Notifications"],
+        summary="Watering notifications (newest first) + unread badge count",
+        responses={200: {"description": "Notification history"}},
+    )
+    def notifications_list(limit: int = 50):
+        return {
+            "notifications": list_notifications(limit=limit),
+            "unread_count": unread_notifications_count(),
+        }
+
+    @app.post(
+        "/api/notifications/read-all",
+        tags=["Notifications"],
+        summary="Mark every notification as read (clears the badge)",
+        responses={200: {"description": "Number of rows updated"}},
+    )
+    def notifications_read_all():
+        updated = mark_all_notifications_read()
+        return {"status": "ok", "updated": updated, "unread_count": unread_notifications_count()}
+
+    @app.post(
+        "/api/notifications/{notification_id}/open",
+        tags=["Notifications"],
+        summary="Mark one notification as opened (its modal was shown)",
+        responses={
+            200: {"description": "Notification updated"},
+            404: {"description": "Notification not found"},
+        },
+    )
+    def notifications_open(notification_id: int):
+        if not mark_notification_opened(notification_id):
+            raise HTTPException(404, "Notification not found")
+        return {"status": "ok", "id": notification_id, "unread_count": unread_notifications_count()}
+
+    @app.post(
+        "/api/notifications/{notification_id}/read",
+        tags=["Notifications"],
+        summary="Mark one notification as read from the notification centre",
+        responses={
+            200: {"description": "Notification updated"},
+            404: {"description": "Notification not found"},
+        },
+    )
+    def notifications_read(notification_id: int):
+        if not mark_notification_read(notification_id):
+            raise HTTPException(404, "Notification not found")
+        return {"status": "ok", "id": notification_id, "unread_count": unread_notifications_count()}
+
+    # ── Grow light (docs/smart_lighting_implementation.md §4) ────────
+
+    @app.get(
+        "/api/lighting/status",
+        tags=["Lighting"],
+        summary=(
+            "Grow-light status: effective profile + source, photoperiod "
+            "window, target/current intensity, relay, override, thermal "
+            "state and the outdoor suppression flag"
+        ),
+        responses={200: {"description": "Current lighting decision"}},
+    )
+    def lighting_status() -> dict:
+        return _light_status_payload(state)
+
+    @app.post(
+        "/api/lighting/config",
+        tags=["Lighting"],
+        summary=(
+            "Update the lighting config (position indoor/outdoor, profile "
+            "mode, photoperiod, thermal thresholds, seasonal windows)"
+        ),
+        responses={
+            200: {"description": "Config persisted and pushed to the ESP"},
+            422: {"description": "Invalid payload"},
+        },
+    )
+    def lighting_config_set(req: LightingConfigRequest) -> dict:
+        # Partial update: only the fields present in the payload are
+        # merged, so the portal can save a single setting (§4.4).
+        provided = req.model_fields_set
+        simple_fields = (
+            "useLocation", "profile_mode", "profile", "photoperiod_start",
+            "photoperiod_hours", "ramp_minutes", "temp_derating_start_c",
+            "temp_emergency_c", "temp_resume_c", "driver_max_percent",
+            "longitude", "tz_longitude",
+        )
+        updates: dict = {}
+        for field in simple_fields:
+            if field in provided:
+                value = getattr(req, field)
+                # An explicit null means "back to the default" for the two
+                # enum-ish keys; decide() would otherwise see None.
+                if value is None and field == "useLocation":
+                    value = "indoor"
+                updates[field] = value
+
+        if req.profiles is not None:
+            profile_updates: dict = {}
+            for name, patch in req.profiles.items():
+                values = {f: getattr(patch, f) for f in patch.model_fields_set}
+                if not values:
+                    continue
+                if "intensity_range" in values:
+                    rng = values["intensity_range"]
+                    if (
+                        not isinstance(rng, list)
+                        or len(rng) != 2
+                        or not (0 <= rng[0] < rng[1] <= 100)
+                    ):
+                        raise HTTPException(
+                            422,
+                            "intensity_range must be [min, max] with "
+                            "0 <= min < max <= 100",
+                        )
+                profile_updates[name] = values
+            if profile_updates:
+                updates["profiles"] = profile_updates
+
+        if req.seasonal_windows is not None:
+            for name, month_day in req.seasonal_windows.items():
+                if name not in lighting_profiles.PROFILE_NAMES:
+                    raise HTTPException(
+                        422, f"Unknown profile in seasonal_windows: {name}"
+                    )
+                if not re.fullmatch(
+                    r"(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])", month_day
+                ):
+                    raise HTTPException(
+                        422,
+                        f"seasonal_windows[{name}] must be an MM-DD date, "
+                        f"got {month_day!r}",
+                    )
+            updates["seasonal_windows"] = dict(req.seasonal_windows)
+
+        if not updates:
+            raise HTTPException(422, "No lighting config field provided")
+
+        previous = _effective_lighting_config()
+        state._lighting_config = {**state._lighting_config, **updates}
+        set_service_config("lighting_config", json.dumps(state._lighting_config))
+        effective = _effective_lighting_config()
+
+        log_event(
+            "lighting",
+            "Lighting config updated",
+            details=", ".join(f"{k}={updates[k]}" for k in sorted(updates)),
+            level="info",
+        )
+        previous_location = previous.get("useLocation") or "indoor"
+        new_location = effective.get("useLocation") or "indoor"
+        if previous_location != new_location:
+            log_event(
+                "lighting",
+                "Lighting position changed",
+                details=(
+                    f"{previous_location} → {new_location}"
+                    + (
+                        " (automatica sospesa)"
+                        if new_location == "outdoor"
+                        else " (automatica attiva)"
+                    )
+                ),
+                level="info",
+            )
+            reason = (
+                "posizione: outdoor — automatica sospesa"
+                if new_location == "outdoor"
+                else "posizione: indoor — automatica attiva"
+            )
+        else:
+            reason = "config aggiornata: " + ", ".join(sorted(updates))
+        decision = _apply_and_sync(state, reason)
+        return {
+            "status": "ok",
+            "config": effective,
+            "autoSuppressed": decision["autoSuppressed"],
+            "autoEnabled": decision["autoEnabled"],
+            "reason": decision["suppression_reason"],
+            "profile": decision["profile"],
+            "profile_source": decision["profile_source"],
+            "syncPending": state._light_sync_pending,
+        }
+
+    @app.post(
+        "/api/lighting/override",
+        tags=["Lighting"],
+        summary=(
+            "Manual override: ON/OFF + brightness 0-100 with optional "
+            "expiry; works in every position (spec §4.2/§4.5)"
+        ),
+        responses={
+            200: {"description": "Override applied (or cleared) and pushed"},
+            422: {"description": "Invalid payload"},
+        },
+    )
+    def lighting_override_set(req: LightingOverrideRequest) -> dict:
+        if req.clear:
+            _clear_light_override(state)
+        else:
+            _apply_light_override(
+                state, bool(req.on), req.percent, req.expiresAt, "panel"
+            )
+        payload = _light_status_payload(state)
+        payload["status"] = "ok"
+        return payload
+
+    @app.get(
+        "/api/lighting/history",
+        tags=["Lighting"],
+        summary="Grow-light history for the charts (ascending)",
+        responses={200: {"description": "light_history rows"}},
+    )
+    def lighting_history(
+        start_date: str | None = None,
+        end_date: str | None = None,
+        limit: int = 2000,
+    ) -> dict:
+        rows = get_light_history(
+            start_date=start_date, end_date=end_date, limit=limit
+        )
+        return {
+            "history": [
+                {
+                    "id": row["id"],
+                    "timestamp": row["timestamp"],
+                    "mode": row["mode"],
+                    "profile": row["profile"],
+                    "currentPercent": row["current_percent"],
+                    "targetPercent": row["target_percent"],
+                    "relay": bool(row["relay"]),
+                    "state": row["state"],
+                    "temperature_c": row["temperature_c"],
+                    "reason": row["reason"],
+                }
+                for row in rows
+            ],
+            "count": len(rows),
+        }
+
+    @app.get(
+        "/api/google-home/authorize",
+        tags=["Google Home"],
+        summary=(
+            "OAuth2 authorize endpoint for the Google Smart Home account "
+            "linking (single user, no DB): issues a one-shot code and "
+            "redirects to the client's redirect_uri"
+        ),
+        responses={
+            200: {"description": "Redirect with authorization code"},
+            400: {"description": "invalid_client / unsupported_response_type"},
+        },
+    )
+    def google_home_authorize(
+        response_type: str = "",
+        client_id: str = "",
+        redirect_uri: str = "",
+        oauth_state: str = Query(default="", alias="state"),
+        scope: str = "",
+    ):
+        # ``state`` (the OAuth parameter) must not shadow the AppState
+        # singleton, hence the aliased query parameter.
+        expected_id, _secret = _google_credentials()
+        if not expected_id or not _secret:
+            raise HTTPException(
+                400, "Google Home client credentials are not configured"
+            )
+        if response_type != "code":
+            raise HTTPException(400, "unsupported_response_type")
+        if client_id != expected_id:
+            raise HTTPException(400, "invalid_client")
+        if not redirect_uri:
+            raise HTTPException(400, "redirect_uri is required")
+
+        code = secrets.token_urlsafe(32)
+        state._google_codes[code] = datetime.utcnow() + timedelta(
+            seconds=GOOGLE_CODE_TTL_SECONDS
+        )
+        from fastapi.responses import RedirectResponse
+
+        separator = "&" if "?" in redirect_uri else "?"
+        location = (
+            f"{redirect_uri}{separator}code={quote(code)}"
+            f"&state={quote(oauth_state)}"
+        )
+        return RedirectResponse(location, status_code=302)
+
+    @app.post(
+        "/api/google-home/token",
+        tags=["Google Home"],
+        summary=(
+            "OAuth2 token endpoint: authorization_code grant (issues the "
+            "access + refresh tokens) and refresh_token grant"
+        ),
+        responses={
+            200: {"description": "access_token / refresh_token"},
+            400: {"description": "invalid_grant"},
+            401: {"description": "invalid_client"},
+        },
+    )
+    async def google_home_token(request: Request):
+        form = await request.form()
+        expected_id, expected_secret = _google_credentials()
+        if not expected_id or not expected_secret:
+            raise HTTPException(
+                400, "Google Home client credentials are not configured"
+            )
+        if (
+            form.get("client_id") != expected_id
+            or form.get("client_secret") != expected_secret
+        ):
+            raise HTTPException(401, "invalid_client")
+
+        grant_type = form.get("grant_type", "")
+        now = datetime.utcnow()
+        if grant_type == "authorization_code":
+            code = str(form.get("code") or "")
+            expires = state._google_codes.pop(code, None)
+            if expires is None or now > expires:
+                raise HTTPException(400, "invalid_grant")
+        elif grant_type == "refresh_token":
+            if form.get("refresh_token") != state._google_refresh:
+                raise HTTPException(400, "invalid_grant")
+        else:
+            raise HTTPException(400, "unsupported_grant_type")
+
+        access_token = secrets.token_urlsafe(32)
+        state._google_access[access_token] = now + timedelta(
+            seconds=GOOGLE_TOKEN_TTL_SECONDS
+        )
+        if state._google_refresh is None:
+            state._google_refresh = secrets.token_urlsafe(32)
+            # Persisted so the grant survives restarts/redeploys; without
+            # it Google's refresh grant fails with invalid_grant after
+            # every deploy and the device goes offline until re-linking.
+            set_service_config("google_refresh_token", state._google_refresh)
+        return {
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": GOOGLE_TOKEN_TTL_SECONDS,
+            "refresh_token": state._google_refresh,
+        }
+
+    def _google_credentials() -> tuple[str | None, str | None]:
+        """Client credentials from env (test/dev) or config.yaml (§6.1)."""
+        cfg = (state.config or {}).get("google_home") or {}
+        client_id = os.environ.get("GOOGLE_HOME_CLIENT_ID") or cfg.get("client_id")
+        client_secret = (
+            os.environ.get("GOOGLE_HOME_CLIENT_SECRET") or cfg.get("client_secret")
+        )
+        return client_id, client_secret
+
+    def _esp_online() -> bool:
+        """True when the last ESP poll is inside the configured threshold
+        (spec §6.2/§6.3): beyond it QUERY reports ``online: false``."""
+        seen = state._esp_status_updated_at
+        if seen is None:
+            return False
+        esp_cfg = (state.config or {}).get("esp") or {}
+        try:
+            interval = int(esp_cfg.get("poll_interval") or 120)
+        except (TypeError, ValueError):
+            interval = 120
+        threshold = max(interval, 120)
+        return (datetime.utcnow() - seen).total_seconds() <= threshold
+
+    def _google_states() -> dict:
+        """QUERY/EXECUTE state block from the server-side cache (§6.2)."""
+        cache = state._light_state_cache or {}
+        return {
+            "on": bool(cache.get("on")),
+            "brightness": int(cache.get("brightness") or 0),
+            "online": _esp_online(),
+        }
+
+    def _google_intent_payload(body: dict) -> tuple[object, dict]:
+        """Extract ``(intent, payload)`` from a Smart Home envelope.
+
+        Google's real requests wrap everything in an ``inputs`` array::
+
+            {"requestId": "…", "inputs": [{"intent": "action.devices.SYNC"}]}
+
+        and SYNC/QUERY inputs carry no ``payload`` at all. The flat
+        legacy form (``{"intent": …, "payload": …}``) is still accepted
+        so direct calls and the existing tests keep working.
+        """
+        inputs = body.get("inputs")
+        source = None
+        if isinstance(inputs, list) and inputs and isinstance(inputs[0], dict):
+            source = inputs[0]
+        if source is None:
+            source = body
+        intent = source.get("intent")
+        payload = source.get("payload")
+        if payload is None:
+            payload = {}
+        return intent, payload
+
+    def _google_request(body, expected_intent: str) -> tuple[str, dict]:
+        """Validate the common Smart Home envelope (§6.5): requestId +
+        intent must match the endpoint. Returns (requestId, payload)."""
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Payload must be a JSON object")
+        request_id = body.get("requestId")
+        if not isinstance(request_id, str) or not request_id:
+            raise HTTPException(400, "Missing requestId")
+        intent, payload = _google_intent_payload(body)
+        if intent != expected_intent:
+            raise HTTPException(400, f"Unexpected intent: {intent!r}")
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "Missing payload")
+        return request_id, payload
+
+    def _google_authorize_intent(request: Request) -> None:
+        """Bearer tokens are enforced only when a client presents one:
+        Google's Smart Home fulfillment does not send our access token on
+        intent requests (the account is already linked), so an absent
+        header is accepted and documented in API.md."""
+        header = request.headers.get("authorization", "")
+        if not header:
+            return
+        if not header.lower().startswith("bearer "):
+            raise HTTPException(401, "Malformed Authorization header")
+        token = header[7:].strip()
+        expires = state._google_access.get(token)
+        if expires is None or datetime.utcnow() >= expires:
+            raise HTTPException(401, "Invalid or expired access token")
+
+    @app.post(
+        "/api/google-home/sync",
+        tags=["Google Home"],
+        summary="Google Smart Home SYNC: device list (the dimmable 'Sole' light)",
+        responses={200: {"description": "SYNC response"}, 400: {"description": "Malformed envelope"}},
+    )
+    async def google_home_sync(request: Request):
+        _google_authorize_intent(request)
+        request_id, _payload = _google_request(
+            await request.json(), "action.devices.SYNC"
+        )
+        return {
+            "requestId": request_id,
+            "payload": {
+                "agentUserId": GOOGLE_AGENT_USER_ID,
+                "devices": [
+                    {
+                        "id": GOOGLE_DEVICE_ID,
+                        "type": "action.devices.types.LIGHT",
+                        "name": {"name": "Sole"},
+                        "traits": [
+                            "action.devices.traits.OnOff",
+                            "action.devices.traits.Brightness",
+                        ],
+                        "willReportState": False,
+                    }
+                ],
+            },
+        }
+
+    @app.post(
+        "/api/google-home/query",
+        tags=["Google Home"],
+        summary="Google Smart Home QUERY: last known state of 'Sole' (§6.2)",
+        responses={200: {"description": "QUERY response"}, 400: {"description": "Malformed envelope"}},
+    )
+    async def google_home_query(request: Request):
+        _google_authorize_intent(request)
+        request_id, _payload = _google_request(
+            await request.json(), "action.devices.QUERY"
+        )
+        return {
+            "requestId": request_id,
+            "payload": {
+                "commands": [
+                    {
+                        "ids": [GOOGLE_DEVICE_ID],
+                        "status": "SUCCESS",
+                        "states": _google_states(),
+                    }
+                ]
+            },
+        }
+
+    @app.post(
+        "/api/google-home/execute",
+        tags=["Google Home"],
+        summary=(
+            "Google Smart Home EXECUTE: OnOff / BrightnessAbsolute applied "
+            "as a manual override with source 'google' (§6.4), then pushed "
+            "to the ESP"
+        ),
+        responses={
+            200: {"description": "EXECUTE response with per-device status"},
+            400: {"description": "Malformed envelope"},
+        },
+    )
+    async def google_home_execute(request: Request):
+        _google_authorize_intent(request)
+        request_id, payload = _google_request(
+            await request.json(), "action.devices.EXECUTE"
+        )
+        commands = payload.get("commands")
+        if not isinstance(commands, list) or not commands:
+            raise HTTPException(400, "payload.commands must be a non-empty list")
+
+        out_commands = []
+        for command in commands:
+            if not isinstance(command, dict):
+                raise HTTPException(400, "Invalid command entry")
+            # Request format (docs: action.devices.EXECUTE) targets devices
+            # with "devices": [{"id": …}]; "ids" (the RESPONSE shape) is
+            # accepted too so legacy/direct payloads keep working.
+            ids = command.get("ids")
+            if not isinstance(ids, list) or not ids:
+                devices = command.get("devices")
+                if isinstance(devices, list) and devices:
+                    ids = [
+                        d.get("id")
+                        for d in devices
+                        if isinstance(d, dict) and d.get("id")
+                    ]
+            if not isinstance(ids, list) or not ids:
+                raise HTTPException(
+                    400, "command device ids must be a non-empty list"
+                )
+            execution = command.get("execution")
+            if not isinstance(execution, list) or not execution:
+                raise HTTPException(400, "command.execution must be a non-empty list")
+
+            status = "SUCCESS"
+            error_code = None
+            for entry in execution:
+                if not isinstance(entry, dict):
+                    status, error_code = "ERROR", "protocolError"
+                    break
+                name = entry.get("command")
+                params = entry.get("params") or {}
+                try:
+                    if name == "action.devices.commands.OnOff":
+                        if not isinstance(params.get("on"), bool):
+                            raise ValueError("on must be a boolean")
+                        _apply_light_override(
+                            state,
+                            on=params["on"],
+                            percent=None if params["on"] else 0.0,
+                            expires_at=None,
+                            source="google",
+                        )
+                    elif name == "action.devices.commands.BrightnessAbsolute":
+                        brightness = params.get("brightness")
+                        if (
+                            isinstance(brightness, bool)
+                            or not isinstance(brightness, (int, float))
+                            or not 0 <= brightness <= 100
+                        ):
+                            raise ValueError("brightness must be 0..100")
+                        _apply_light_override(
+                            state,
+                            on=True,
+                            percent=float(brightness),
+                            expires_at=None,
+                            source="google",
+                        )
+                    else:
+                        status, error_code = "ERROR", "protocolError"
+                        break
+                except ValueError:
+                    status, error_code = "ERROR", "protocolError"
+                    break
+                except HTTPException:
+                    raise
+                except Exception:
+                    logger.exception("Google Home EXECUTE failed")
+                    status, error_code = "ERROR", "commandFailed"
+                    break
+
+            # §6.5: the response goes out AFTER the ESP push; a failed push
+            # keeps the server state updated but tells Google the device is
+            # offline (it retries on the next QUERY/EXECUTE).
+            if status == "SUCCESS" and state._light_sync_pending:
+                status, error_code = "ERROR", "deviceOffline"
+
+            entry_out = {"ids": ids, "status": status}
+            if status == "SUCCESS":
+                entry_out["states"] = _google_states()
+            else:
+                entry_out["errorCode"] = error_code or "commandFailed"
+            out_commands.append(entry_out)
+
+        return {"requestId": request_id, "payload": {"commands": out_commands}}
+
+    @app.post(
+        "/api/google-home",
+        tags=["Google Home"],
+        summary=(
+            "Single Cloud fulfillment URL: Google posts SYNC, QUERY and "
+            "EXECUTE to the same URL, so this dispatcher routes each "
+            "request by intent to the dedicated handler"
+        ),
+        responses={
+            200: {"description": "Intent-specific response"},
+            400: {"description": "Malformed envelope or unknown intent"},
+        },
+    )
+    async def google_home_fulfillment(request: Request):
+        # Google sends every smart-home intent to ONE fulfillment URL, so
+        # the URL configured in the Developer Console must point here and
+        # not at /execute (which only accepts EXECUTE).
+        body = await request.json()
+        intent, _ = (
+            _google_intent_payload(body)
+            if isinstance(body, dict)
+            else (None, {})
+        )
+        if intent == "action.devices.SYNC":
+            return await google_home_sync(request)
+        if intent == "action.devices.QUERY":
+            return await google_home_query(request)
+        if intent == "action.devices.EXECUTE":
+            return await google_home_execute(request)
+        raise HTTPException(400, f"Unexpected intent: {intent!r}")
 
     @app.get(
         "/api/health",
@@ -1298,23 +2695,95 @@ def _register_routes(app: FastAPI):
 # ── Background jobs ─────────────────────────────────────────────────
 
 
-def _inference_cycle(st: AppState) -> dict[str, float] | None:
-    """Run one full inference cycle and return the watered dosages.
+def _inference_cycle(st: AppState, source: str = "scheduled") -> dict | None:
+    """Run one full inference cycle and report what it did.
 
-    Returns ``{plant_name: dose_seconds}`` for the plants actually watered
-    this cycle, or ``None`` when the cycle failed (error is logged). The
-    scheduled job ignores the return value; the manual ``/api/inference/run``
-    endpoint relays it to the caller.
+    Returns ``{"watered": {plant: ml}, "proposed": {plant: ml}}``, or ``None``
+    when the cycle failed (error is logged). ``watered`` holds the doses that
+    were actually dispensed (empty in ``notification`` mode); ``proposed``
+    holds the doses that were only reported to the clients. The scheduled job
+    ignores the return value; the manual ``/api/inference/run`` endpoint
+    relays it to the caller.
+
+    Mode handling:
+
+    - ``automatic`` — everything is watered, nothing is proposed.
+    - ``notification`` — dry-run: the very same doses are computed but the ESP
+      is never commanded and the cistern is left untouched; all of them are
+      proposed and persisted as a notification.
+    - ``custom`` — per plant: ``_watering_plan[plant] == "automatic"`` waters,
+      ``"notification"`` proposes. A notification is created for the proposed
+      subset only.
     """
     try:
         status = st.esp.get_status()
         _capture_esp_status(st, status)
-        return _run_inference_with_status(st, status)
+        mode = st._watering_mode
+        dry_run = mode == "notification"
+        notify_only = (
+            {
+                plant
+                for plant, action in st._watering_plan.items()
+                if action == "notification"
+            }
+            if mode == "custom"
+            else set()
+        )
+        proposed: dict[str, float] = {}
+        watered = _run_inference_with_status(
+            st,
+            status,
+            dry_run=dry_run,
+            notify_only=notify_only,
+            proposed_doses=proposed,
+        )
+        if proposed:
+            notification_id = _create_watering_notification(
+                proposed, source, st.config
+            )
+            if notification_id is not None:
+                logger.info(
+                    "Watering notification #%d created (%d plants, mode=%s)",
+                    notification_id, len(proposed), mode,
+                )
+        return {"watered": watered, "proposed": proposed}
     except Exception as e:
         tb = traceback.format_exc()
         logger.exception("Inference cycle failed")
         log_event("error", f"Inference cycle failed: {e}", details=tb, level="error")
         return None
+
+
+def _create_watering_notification(
+    doses: dict[str, float], source: str, plants_cfg: dict
+) -> int | None:
+    """Persist a watering proposal and return the notification id.
+
+    ``doses`` holds the exact mL values the automatic mode would have
+    dispensed, so the modal shows the same numbers as a real watering.
+
+    Returns ``None`` when an identical proposal is already in the history:
+    the clients have been shown exactly that notification, so re-sending it
+    every hour would only be noise. Any change in plants or doses produces a
+    different body and therefore a new notification.
+    """
+    parts = [
+        f"{plants_cfg.get(name, {}).get('display_name', name)} {dose:.0f} ml"
+        for name, dose in doses.items()
+    ]
+    total = sum(doses.values())
+    title = (
+        f"{len(doses)} pianta da innaffiare"
+        if len(doses) == 1
+        else f"{len(doses)} piante da innaffiare"
+    )
+    body = f"{', '.join(parts)} — totale {total:.0f} ml"
+    if notification_exists_with(title, body):
+        logger.info(
+            "Watering proposal already reported (%s) — duplicate skipped", body
+        )
+        return None
+    return insert_notification(source=source, doses=doses, title=title, body=body)
 
 
 # Hard, model-independent floor on watering pulse volume. Any dose the BN
@@ -1369,24 +2838,79 @@ def _capture_esp_status(st: AppState, status: dict) -> None:
     st._esp_status_updated_at = datetime.utcnow()
 
 
-def _run_inference_with_status(st: AppState, status: dict) -> dict[str, float]:
+def _refresh_esp_status(st: AppState, *, force: bool = False,
+                        max_age_s: float = 10.0) -> None:
+    """Re-read ``GET /status`` so the cached snapshot tracks the real relay.
+
+    The portal switch derives its next command from ``relay``: with a stale
+    cache the toggle sends the inverted command and the light appears stuck
+    (spec §4.5). Called after every light push — the ESP just changed state
+    — and before serving ``/api/lighting/status`` when the snapshot is older
+    than ``max_age_s``, because the ESP also moves on its own (anti-chattering
+    release up to 120 s after a toggle, thermal derate, photoperiod edge).
+
+    Never raises and never wipes a good snapshot: on failure the previous
+    values stay in place and the caller serves them as before.
+    """
+    if st.esp is None:
+        return
+    updated = st._esp_status_updated_at
+    if (not force and updated is not None
+            and (datetime.utcnow() - updated).total_seconds() < max_age_s):
+        return
+    try:
+        status = st.esp.get_status(timeout=3.0)
+    except Exception as exc:
+        # Offline ESP is a normal condition (spec §6.2): keep the last
+        # snapshot, the online/offline flags already key off its timestamp.
+        logger.debug("ESP status refresh skipped: %s", exc)
+        return
+    _capture_esp_status(st, status)
+
+
+def _run_inference_with_status(
+    st: AppState,
+    status: dict,
+    dry_run: bool = False,
+    notify_only: set[str] | None = None,
+    proposed_doses: dict[str, float] | None = None,
+) -> dict[str, float]:
     """Run inference using a pre-fetched status dict.
 
     Shared between the scheduled inference cycle and simulations/tests that
     supply their own status snapshot (e.g. a mock ESP).
 
+    Parameters
+    ----------
+    dry_run:
+        When True the cycle computes the doses but never commands the ESP
+        and never decrements the cistern — used by the ``notification``
+        watering mode, where the user is notified instead of the plants
+        being watered.
+    notify_only:
+        Plant ids that must be reported instead of watered while the rest of
+        the cycle waters normally — the ``custom`` mode's per-plant plan.
+        Ignored when ``dry_run`` is already True (everything is proposed).
+    proposed_doses:
+        Optional output dict receiving every proposed dose (both in dry-run
+        and for the ``notify_only`` plants), so the caller can build the
+        notification without re-deriving the split.
+
     Returns
     -------
     dict[str, float]
-        ``{plant_name: dose_seconds}`` for the plants that were *actually*
-        watered by THIS inference call. Plants skipped due to the hour-window
-        block, ``will_water=False``, or pump-already-on are NOT included.
+        ``{plant_name: dose_ml}`` for the plants that were *actually* watered
+        by THIS inference call (empty in dry-run mode — the proposals go to
+        ``proposed_doses``).
+        Plants skipped due to the hour-window block, ``will_water=False``,
+        or pump-already-on are NOT included.
         The caller (e.g. ``SimulationEngine._step_locked``) uses this dict
         to apply the post-watering soil boost — using ``_last_watered_doses``
         for that is unsafe because it is a persistent dict that survives
         across calls.
     """
     triggered_doses: dict[str, float] = {}
+    notify_only = notify_only or set()
     try:
         wx = st.weather.fetch()
         pump_on = status["water_pump"] == "on"
@@ -1560,34 +3084,54 @@ def _run_inference_with_status(st: AppState, status: dict) -> dict[str, float]:
             )
 
             if will_water and status.get("water_low_alert") != "on":
-                st.esp.start_watering(cfg["esp_target"])
-                time.sleep(dose_seconds)
-                st.esp.stop_watering(cfg["esp_target"])
-                st._last_watered_doses[plant_name] = dose_ml
-                triggered_doses[plant_name] = dose_ml
-                # Track cistern water usage. Cap at 0 — the sensor (water_low_alert)
-                # is the source of truth for "tank is empty"; we just keep the
-                # estimate conservative.
-                previous_level = st._cistern_level_ml
-                st._cistern_level_ml = max(0.0, previous_level - dose_ml)
-                set_cistern_level(st._cistern_level_ml)
-                cistern_capacity = st.config.get("cistern_capacity_ml", 30000)
-                if st._cistern_level_ml != previous_level:
-                    logger.debug(
-                        "Cistern: %.0f → %.0f mL (−%.0f mL for %s)",
-                        previous_level, st._cistern_level_ml, dose_ml, cfg["display_name"],
+                if dry_run or plant_name in notify_only:
+                    # Notification mode (or this plant is set to "notification"
+                    # in the custom plan): report the exact dose that would
+                    # have been dispensed, but never touch the ESP, the
+                    # cistern or _last_watered_doses.
+                    if proposed_doses is not None:
+                        proposed_doses[plant_name] = dose_ml
+                    cistern_capacity = st.config.get("cistern_capacity_ml", 30000)
+                    log_event(
+                        "inference",
+                        f"Watering proposed: {cfg['display_name']}",
+                        details=(
+                            f"target={cfg['esp_target']} dose={dose_ml:.0f}mL ({dose_seconds:.2f}s) "
+                            f"prob={prob:.2f} threshold={threshold} hour={hour_now} "
+                            f"cistern={st._cistern_level_ml:.0f}/{cistern_capacity:.0f}mL"
+                        ),
+                        level="info",
                     )
-                log_event(
-                    "command",
-                    f"Watering triggered: {cfg['display_name']}",
-                    details=(
-                        f"target={cfg['esp_target']} dose={dose_ml:.0f}mL ({dose_seconds:.2f}s) "
-                        f"prob={prob:.2f} threshold={threshold} hour={hour_now} "
-                        f"cistern={st._cistern_level_ml:.0f}/{cistern_capacity:.0f}mL"
-                    ),
-                    level="debug",
-                )
-                triggered_plants.append(plant_name)
+                    triggered_plants.append(plant_name)
+                else:
+                    st.esp.start_watering(cfg["esp_target"])
+                    time.sleep(dose_seconds)
+                    st.esp.stop_watering(cfg["esp_target"])
+                    st._last_watered_doses[plant_name] = dose_ml
+                    triggered_doses[plant_name] = dose_ml
+                    # Track cistern water usage. Cap at 0 — the sensor (water_low_alert)
+                    # is the source of truth for "tank is empty"; we just keep the
+                    # estimate conservative.
+                    previous_level = st._cistern_level_ml
+                    st._cistern_level_ml = max(0.0, previous_level - dose_ml)
+                    set_cistern_level(st._cistern_level_ml)
+                    cistern_capacity = st.config.get("cistern_capacity_ml", 30000)
+                    if st._cistern_level_ml != previous_level:
+                        logger.debug(
+                            "Cistern: %.0f → %.0f mL (−%.0f mL for %s)",
+                            previous_level, st._cistern_level_ml, dose_ml, cfg["display_name"],
+                        )
+                    log_event(
+                        "command",
+                        f"Watering triggered: {cfg['display_name']}",
+                        details=(
+                            f"target={cfg['esp_target']} dose={dose_ml:.0f}mL ({dose_seconds:.2f}s) "
+                            f"prob={prob:.2f} threshold={threshold} hour={hour_now} "
+                            f"cistern={st._cistern_level_ml:.0f}/{cistern_capacity:.0f}mL"
+                        ),
+                        level="debug",
+                    )
+                    triggered_plants.append(plant_name)
             else:
                 st._last_watered_doses.pop(plant_name, None)
                 if will_water and status.get("water_low_alert") == "on":
@@ -1596,13 +3140,26 @@ def _run_inference_with_status(st: AppState, status: dict) -> dict[str, float]:
                               details=f"prob={prob:.2f} threshold={threshold}",
                               level="warn")
 
+        n_proposed = len(proposed_doses or {})
+        # Keep the historical message shape: "(N watered)" for real cycles and
+        # "(N proposed)" only when a dry-run actually had something to report;
+        # a custom-plan cycle reports both halves.
+        if dry_run and n_proposed:
+            verb = f"{n_proposed} proposed"
+        elif n_proposed:
+            verb = f"{len(triggered_doses)} watered, {n_proposed} proposed"
+        else:
+            verb = f"{len(triggered_doses)} watered"
         details = (f"plants={[c['display_name'] for c in st.config['plants'].values()]}; "
                    f"soil_moisture={status['soil_moisture']}; "
                    f"air_temp={status['air_temperature']}; air_humid={status['air_humidity']}; "
                    f"cloud_cover={wx['cloud_cover']}; rain={wx['rain_forecast']}; "
                    f"hour={hour_now}; watered={triggered_plants}; "
-                   f"hour_blocked={blocked_by_hour}; bn_would_water={bn_would_water}")
-        log_event("inference", f"Inference cycle completed ({len(triggered_plants)} watered)",
+                   f"proposed={list((proposed_doses or {}).keys())}; "
+                   f"hour_blocked={blocked_by_hour}; bn_would_water={bn_would_water}; "
+                   f"mode={st._watering_mode}")
+        log_event("inference",
+                  f"Inference cycle completed ({len(triggered_plants)} {verb})",
                   details=details,
                   level="info")
     except Exception as e:

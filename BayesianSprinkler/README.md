@@ -179,6 +179,15 @@ Starts a FastAPI server (default `http://0.0.0.0:8080`) with:
 | `/api/audit-log` | GET | Audit log entries (newest first), filterable by `filter` / `category`, with `limit` |
 | `/api/audit-log` | DELETE | Clear all audit log entries |
 | `/api/audit-log/export` | GET | Download the audit log as CSV |
+| `/api/inference/run` | POST | Run one inference cycle immediately; returns `{status, watered, mode}` |
+| `/api/service/config` | GET | All `service_config` pairs (`paused`, `watering_mode`) |
+| `/api/service/pause` | POST | Stop the hourly inference job (idempotent) |
+| `/api/service/resume` | POST | Restart the hourly inference job (idempotent) |
+| `/api/service/watering-mode` | POST | Switch between `automatic`, `notification` and `custom` (persisted, optional per-plant `plan`) |
+| `/api/notifications` | GET | Watering notification history + `unread_count` badge |
+| `/api/notifications/{id}/open` | POST | Mark one notification as opened (its modal was shown) |
+| `/api/notifications/{id}/read` | POST | Mark one notification as read from the centre |
+| `/api/notifications/read-all` | POST | Mark every notification as read |
 
 ### Background jobs (APScheduler)
 
@@ -187,6 +196,33 @@ Starts a FastAPI server (default `http://0.0.0.0:8080`) with:
 | **Inference cycle** | `poll_interval` (default 1800 s) | Reads ESP sensors + weather, logs every plant's BN decision (`need_water=yes/no`) to SQLite, waters if `P(need water) > threshold` |
 
 Dry-day telemetry stays consistent because the plant loop also logs to SQLite during the inference cycle itself.
+
+### Watering modes & notifications
+
+`POST /api/service/watering-mode` picks how the cycle acts; the value is persisted in `service_config` and read back by every client via `GET /api/service/config`.
+
+| Mode | Inference cycle | Clients see |
+|---|---|---|
+| `automatic` (default) | Waters through the ESP exactly as before | Nothing new |
+| `notification` | **Dry-run**: same doses, no ESP command, cistern untouched, `_last_watered_doses` not updated | A notification with the exact mL the automatic mode would have dispensed |
+| `custom` | Per plant, following `service_config.watering_plan`: `automatic` waters, `notification` proposes | A notification carrying only the proposed plants |
+
+- The plan is set together with the mode (`POST /api/service/watering-mode` with `{"mode": "custom", "plan": {plant: "automatic"|"notification"}}`), persisted as JSON and returned expanded to every configured plant; plants missing from the plan default to `automatic`.
+- The `water_low_alert` gate and the watering-hour window stay active in dry-run, so a proposal is created exactly when watering would have happened.
+- Each proposal is persisted in the `notifications` table (capped at 200 rows, newest first) as `title`/`body`/`doses` JSON.
+- **Dedup, scoped to the day**: while the soil stays dry the hourly cycle recomputes the same doses — an identical `title`+`body` already reported *today* is not inserted again, so neither the portal nor the phone is notified twice. The same proposal on a new day is news and is sent again; any change in plants or doses also produces a new notification.
+- The badge counts notifications that were **neither opened** (report modal shown) **nor read** (seen in the notification centre). `opened_at`/`read_at` are set server-side by the endpoints above.
+- Clients: the web portal shows a bell + modal (`NotificationBell`, `WateringReportModal`); the Flutter app polls every 30 s and shows an in-app dialog when in the foreground, a system notification otherwise (Android only — iOS has no background service).
+
+### Grow light & Google Home
+
+The smart grow-light control follows [`docs/smart_lighting_implementation.md`](../docs/smart_lighting_implementation.md) (Revision 2):
+
+- **Config** — the `lighting:` block in `config.yaml` (see `config.yaml.example`) seeds the defaults; runtime changes are persisted in `service_config` and take effect on the next decision. The portal's Settings → *Illuminazione* section owns `useLocation`, `profile_mode`/`profile`, photoperiod, ramp and thermal thresholds.
+- **Decision** — `GET /api/lighting/status` recomputes the effective profile (seasonal rotation or pinned), the photoperiod window (solar-noon centred, midnight wrap), the thermal derating state and any override. Every change is written to the `light_history` table and pushed to the ESP with `POST /light` (`syncPending` flags a failed push, retried on the next cycle).
+- **Outdoor** — `useLocation: outdoor` sets `autoSuppressed: true`: only the scheduled ignition stops. `POST /api/lighting/override` (panel) and Google Home keep working, and switching back to `indoor` resyncs the ESP.
+- **Google Home** — `/api/google-home/{sync,query,execute}` implements the Smart Home fulfillment for the dimmable device **"Sole"**; `POST /api/google-home/authorize` + `/token` provide the single-user OAuth2 account linking (120 s code TTL, 1 h access tokens in memory; the refresh token is persisted in `service_config` so redeploys don't orphan Google's grant). Credentials come from `GOOGLE_HOME_CLIENT_ID`/`GOOGLE_HOME_CLIENT_SECRET` (preferred) or `google_home.*` in `config.yaml`. The fulfillment URL must be HTTPS — a `cloudflared` tunnel is documented in the root README.
+- **Tests** — `tests/test_lighting.py` (profiles, rotation edges, outdoor constraint, REST contract, ESP sync, thermal notifications) and `tests/test_google_home.py` (SYNC/QUERY/EXECUTE envelopes, error mapping, OAuth grants).
 
 ### Sensor routing & error handling
 
@@ -205,6 +241,9 @@ sensor_history (id, timestamp, plant_type, soil_moisture,
                 rain_forecast, need_water)
 
 audit_log (id, timestamp, category, message, details)
+
+notifications (id, source, doses, title, body,
+               created_at, opened_at, read_at)
 ```
 
 The `audit_log` table records every inference, ESP command, water-level alert, and error (with traceback) so failures are greppable and exportable via `/api/audit-log/export`.
@@ -277,12 +316,12 @@ docker compose up web-frontend
 
 | Tab | Description |
 |---|---|
-| **Dashboard** | Real-time ESP telemetry (temp, humidity, soil moisture, pump status), cistern level widget, weather context from Open-Meteo, per-plant Bayesian need probabilities |
+| **Dashboard** | Real-time ESP telemetry (temp, humidity, soil moisture, pump status), grow-light panel (profile, relay/intensity gauges, mode selector + manual dimmer), cistern level widget, weather context from Open-Meteo, per-plant Bayesian need probabilities |
 | **Control** | Plant selector, Direct ESP / Via Bayesian routing toggle, Start/Stop buttons, dispense amount (ml) presets |
 | **Simulation** | Interactive simulation of the inference cycle over configurable weather/soil scenarios |
 | **Camera** | ESP32-CAM live video stream |
 | **Logs** | Audit log with error-count banner, "view errors" filter, and expandable detail rows (tracebacks) |
-| **Settings** | ESP32 URL, Bayesian Server URL, polling interval — persisted to browser `localStorage` |
+| **Settings** | ESP32 URL, Bayesian Server URL, polling interval, illumination (position indoor/outdoor, growth profile, photoperiod, thermal thresholds) — persisted to browser `localStorage`, illumination pushed to `POST /api/lighting/config` |
 
 ### CORS
 

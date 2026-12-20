@@ -4,7 +4,7 @@ const DEFAULT_SETTINGS = {
   pollingInterval: 2000,
   setupCompleted: false,
   useLocation: 'indoor', // 'indoor' | 'outdoor'
-  wateringMode: 'automatic', // 'automatic' | 'notification'
+  wateringMode: 'automatic', // 'automatic' | 'notification' | 'custom'
   theme: 'system', // 'system' | 'light' | 'dark'
 }
 

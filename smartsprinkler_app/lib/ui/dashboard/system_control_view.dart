@@ -176,6 +176,43 @@ class _ServiceCard extends StatelessWidget {
               onChanged: (value) => vm.setServicePaused(!value),
             ),
           ),
+          if (vm.notificationMode) ...[
+            const SizedBox(height: 4),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF3E0),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFFF9800), width: 1),
+              ),
+              child: const Row(
+                children: [
+                  Icon(Icons.notifications_none, size: 16, color: Color(0xFFE65100)),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Solo notifica',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFFE65100),
+                          ),
+                        ),
+                        SizedBox(height: 2),
+                        Text(
+                          'Il server calcola le dosi ma non innaffia: trovi la proposta nelle notifiche.',
+                          style: TextStyle(fontSize: 11, color: Color(0xFF718096)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );

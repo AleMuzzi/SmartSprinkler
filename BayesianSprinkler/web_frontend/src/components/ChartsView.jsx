@@ -13,7 +13,8 @@ import {
   Tooltip,
   Legend,
 } from 'recharts'
-import { fetchCharts } from '../services/api.js'
+import { fetchCharts, fetchLightingHistory } from '../services/api.js'
+import { mapLightHistory } from '../services/lighting.js'
 
 const PLANT_COLORS = ['#2563eb', '#16a34a', '#dc2626', '#9333ea', '#f59e0b']
 
@@ -58,6 +59,12 @@ function mergeContinuous(payload) {
   for (const p of payload.temperature || []) push(p.timestamp, 'temperature', p.value)
   for (const p of payload.humidity || []) push(p.timestamp, 'humidity', p.value)
   for (const p of payload.cistern || []) push(p.timestamp, 'cistern', p.value)
+  // Grow light (spec §5.4): same timestamp grid, gaps where the light
+  // history has no row (mapped upstream by mapLightHistory).
+  for (const p of payload.lightPoints || []) {
+    push(p.timestamp, 'light_current', p.light_current)
+    push(p.timestamp, 'light_target', p.light_target)
+  }
   return [...byTs.values()].sort((a, b) => (a.timestamp < b.timestamp ? -1 : 1))
 }
 
@@ -100,12 +107,20 @@ export function ChartsView() {
     setLoading(true)
     setError(null)
     try {
-      const data = await fetchCharts({
-        startDate: startDate || null,
-        endDate: endDate || null,
-        bucket,
-      })
-      setPayload(data)
+      const [data, lightHist] = await Promise.all([
+        fetchCharts({
+          startDate: startDate || null,
+          endDate: endDate || null,
+          bucket,
+        }),
+        // A missing light history must never take the whole chart down.
+        fetchLightingHistory({
+          startDate: startDate || null,
+          endDate: endDate || null,
+          limit: 2000,
+        }).catch(() => ({ history: [] })),
+      ])
+      setPayload({ ...data, lightPoints: mapLightHistory(lightHist.history) })
     } catch (e) {
       setError(e.message)
     } finally {
@@ -128,6 +143,8 @@ export function ChartsView() {
   const ambientVisible = isVisible('temperature') || isVisible('humidity')
   const cisternVisible = isVisible('cistern')
   const wateringVisible = plants.some((p) => isVisible(`w_${p}`))
+  const lightPoints = payload?.lightPoints || []
+  const lightVisible = (isVisible('light_current') || isVisible('light_target')) && lightPoints.length > 0
 
   const plantName = (id) => {
     const known = { habanero: 'Habanero', naga_morich: 'Naga Morich', carolina_reaper: 'Carolina Reaper', rosmarino: 'Rosmarino' }
@@ -274,6 +291,55 @@ export function ChartsView() {
                   />
                 )}
               </ComposedChart>
+            </ResponsiveContainer>
+          )}
+
+          {/* Grow light intensity: current vs target, shared x-axis (§5.4). */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-sm font-semibold text-gray-600">Grow light intensity (%)</h4>
+            <div className="flex items-center gap-3">
+              <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none">
+                <input type="checkbox" checked={isVisible('light_current')} onChange={() => toggle('light_current')} className="accent-amber-500" />
+                <span className="font-medium text-amber-600">Intensità attuale</span>
+              </label>
+              <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none">
+                <input type="checkbox" checked={isVisible('light_target')} onChange={() => toggle('light_target')} className="accent-blue-600" />
+                <span className="font-medium text-blue-600">Intensità target</span>
+              </label>
+            </div>
+          </div>
+          {lightVisible && (
+            <ResponsiveContainer width="100%" height={220}>
+              <LineChart data={continuous}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" />
+                <XAxis dataKey="timestamp" tickFormatter={formatAxisTs} tick={{ fontSize: 11 }} />
+                <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} unit="%" />
+                <Tooltip labelFormatter={formatAxisTs} />
+                <Legend />
+                {isVisible('light_current') && (
+                  <Line
+                    type="monotone"
+                    dataKey="light_current"
+                    name="Intensità attuale"
+                    stroke="#f59e0b"
+                    strokeWidth={2}
+                    dot={false}
+                    connectNulls
+                  />
+                )}
+                {isVisible('light_target') && (
+                  <Line
+                    type="monotone"
+                    dataKey="light_target"
+                    name="Intensità target"
+                    stroke="#2563eb"
+                    strokeWidth={2}
+                    strokeDasharray="5 4"
+                    dot={false}
+                    connectNulls
+                  />
+                )}
+              </LineChart>
             </ResponsiveContainer>
           )}
 
